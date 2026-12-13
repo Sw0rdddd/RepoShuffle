@@ -22,9 +22,22 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '9.1.0'
+      - name: Cache Maven repository
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository
+          key: ci-maven-${{ runner.os }}-${{ hashFiles('tests/test_java.py') }}
+          restore-keys: |
+            ci-maven-${{ runner.os }}-
       - run: python -m pip install -e ".[dev]"
       - run: python -m ruff check src tests scripts
       - run: python -m ruff format --check src tests scripts
       - run: python -c "from pathlib import Path; Path('.tmp').mkdir(exist_ok=True)"
-      - run: python -m pytest -q --basetemp=.tmp/pytest
+      - env:
+          MAVEN_OPTS: >-
+            -Daether.connector.basic.threads=2
+            -Daether.transport.http.retryHandler.count=6
+            -Daether.transport.http.retryHandler.interval=5000
+            -Daether.transport.http.retryHandler.serviceUnavailable=429,500,502,503,504
+        run: python -m pytest -q --basetemp=.tmp/pytest
       - run: python -m build --outdir .tmp/dist
