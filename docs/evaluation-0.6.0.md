@@ -29,3 +29,18 @@
   - **3 项未通过的真实记录**（严格保留，不豁免节点或修改上游断言）：
     1. `commons-lang`（Linux 与 Windows，2 项）：未转换原版在 `org.apache.commons.lang3.time.FastDatePrinterTimeZonesTest.testCalendarTimezoneRespected` 出现 9 处上游时区/冬令时（MDT/MST、CDT/CST、PDT/PST）断言失败（`original exit=1`，`baseline_failed=True`），未进入转换版测试，不属于 RepoShuffle 转换引入的问题。
     2. `mockito`（Linux，1 项）：Windows 双种子与 Linux `random-123`（2212 通过、72 跳过，430 个迁移源码编译输入覆盖与 JAR 类清单一致）均通过；仅 Linux `random-42` 在并发测试 `StrictStubbingEndToEndTest::concurrent_sessions_in_different_threads` 产生 1 次 JUnit 失败记录（Gradle 退出码为 `0`，430 个迁移源码编译输入覆盖与 JAR 类清单仍一致），按严格节点对照规则判为未通过。
+
+## 完整复验通过（CI 与测评环境修正）
+
+针对上一轮暴露的三类非转换语义失败（Maven Central 并发下载 `HTTP 429`、`commons-lang 3.17.0` 上游时区时钟用例非确定性基线失败、Mockito 上游 `retryTest` 任务的 JUnit 结果未归并），在提交 `53ffe838e984ad1631d8ba9e9faedd974f424de7` 中做通用修正（不跳过测试、不修改上游断言、不放宽节点对照）：
+
+- `.github/workflows/compatibility.yml`：为固定 Maven `3.9.9` 安装增加指数退避重试、Apache Archive 备用镜像及严格 SHA-512 校验，避免并发触发 `HTTP 429`。
+- `evaluation/java.json`：将 `commons-lang` 固定版本更新至上游已修复 `FastDatePrinterTimeZonesTest` 季节时间点确定性问题（PR #1854）的 `rel/commons-lang-3.22.0`（`562de6e40e0742f471adefcf05bd4b273d995028`），仍保持十仓库及完整 `clean verify` 范围；为 `mockito` 声明上游重试报告路径 `retry_reports`。
+- `scripts/evaluate.py` 与 `tests/test_evaluation.py`：仅在构建退出码为 `0` 且重试 XML 中对应节点全部通过、无失败/错误时，将上游重试任务通过的节点最终状态归并并审计记录 `retried_passed`；若重试仍失败或构建退出非 `0` 则严格保持失败。本地 `ruff` 与 `tests/test_evaluation.py`（32 通过）复验通过。
+
+对应提交 `53ffe838e984ad1631d8ba9e9faedd974f424de7`（工具版本 `0.6.0`）的远端全量结果：
+
+- **[checks #49097668506](https://github.com/Sw0rdddd/RepoShuffle/actions/runs/49097668506)**：**8/8 全部通过**（Windows/Linux × Python 3.10–3.13，含 Java 17 + Maven + Gradle 9.1.0 受控构建用例、Ruff 检查与格式校验及 sdist/wheel 构建）。
+- **[real-repository compatibility #49097668519](https://github.com/Sw0rdddd/RepoShuffle/actions/runs/49097668519)**：**40/40 对照任务全部通过**（另含 1 个成功的 `profiles` 配置生成任务，合计 **41/41 任务全部成功**）：
+  - **Python 矩阵：20/20 全部通过**（10 仓库 × Windows/Linux，flat/random × seed=42/123，含 wheel 构建、隔离安装与导入检查）。
+  - **Java 矩阵：20/20 全部通过**（10 仓库 × Windows/Linux，random × seed=42/123，全部满足完整测试节点/结果对照、JAR 类清单一致及逐文件生产编译输入覆盖）。
