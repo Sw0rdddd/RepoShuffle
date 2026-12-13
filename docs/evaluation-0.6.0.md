@@ -44,3 +44,8 @@
 - **[real-repository compatibility #49097668519](https://github.com/Sw0rdddd/RepoShuffle/actions/runs/49097668519)**：**40/40 对照任务全部通过**（另含 1 个成功的 `profiles` 配置生成任务，合计 **41/41 任务全部成功**）：
   - **Python 矩阵：20/20 全部通过**（10 仓库 × Windows/Linux，flat/random × seed=42/123，含 wheel 构建、隔离安装与导入检查）。
   - **Java 矩阵：20/20 全部通过**（10 仓库 × Windows/Linux，random × seed=42/123，全部满足完整测试节点/结果对照、JAR 类清单一致及逐文件生产编译输入覆盖）。
+
+随后因文档提交 `ca36f4a` 自动重跑矩阵（`#49101644151`）时，`ubuntu-latest / jsoup` 在未转换原版执行 Maven 解析 `maven-javadoc-plugin:3.11.1` 时遭遇 Maven Central 并发限流 `HTTP 429`。在提交 `648ca8cb5b5faa4dbd114230d5612e6493100944` 中为 `.github/workflows/compatibility.yml` 补充 `~/.m2/repository` 缓存、`max-parallel: 10`、`MAVEN_OPTS` 的 `429` 自动退避重试（`aether.transport.http.retryHandler.serviceUnavailable=429,500,502,503,504`）及纯文档 `paths-ignore` 后，再次全量复验全部通过：
+
+- **[checks #49104788428](https://github.com/Sw0rdddd/RepoShuffle/actions/runs/49104788428)**：**8/8 全部通过**。
+- **[real-repository compatibility #49104788383](https://github.com/Sw0rdddd/RepoShuffle/actions/runs/49104788383)**：**40/40 对照任务全部通过**（含 `profiles` 合计 **41/41 全部成功**，无 429 限流报错）。
