@@ -12,7 +12,7 @@
 - [Java](../evaluation/java.json)：十仓库，random；配置声明提交、JDK、构建工具版本、生产源码根、任务、报告和 JAR 范围。部分 Gradle 项目仅覆盖声明的核心构建单元，不是全仓库全任务验证。
 - 共用 [scripts/evaluate.py](../scripts/evaluate.py)。完整真实仓库矩阵仅在 [Actions](../.github/workflows/compatibility.yml) 中执行；不在本地或 Docker 重跑，不另建备选仓库组。
 
-CI 使用 Windows/Linux、seed=42/123。推送 main、每周一北京时间 00:00 和手动触发保持原有机制；文档修改不会主动调用远端运行，但推送 main 仍会自动触发工作流。
+CI 使用 Windows/Linux、seed=42/123。推送 `main`（非纯文档变更）、每周一北京时间 00:00 和手动触发自动运行完整矩阵；纯文档/README 提交不触发远端真实仓库重跑，Maven 任务启用本地仓库缓存、并发限流与 429 自动重试。
 
 ## 当前对照规则与缺口
 
