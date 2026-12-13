@@ -22,6 +22,39 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '9.1.0'
+      - name: Configure Maven mirror and retries
+        shell: bash
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          settings = Path.home() / '.m2' / 'settings.xml'
+          settings.parent.mkdir(parents=True, exist_ok=True)
+          settings.write_text(
+              '<settings xmlns="http://maven.apache.org/SETTINGS/1.2.0">\n'
+              '  <mirrors>\n'
+              '    <mirror>\n'
+              '      <id>google-maven-central</id>\n'
+              '      <name>Google Maven Central Mirror</name>\n'
+              '      <url>https://maven-central.storage-download.googleapis.com/maven2</url>\n'
+              '      <mirrorOf>central</mirrorOf>\n'
+              '    </mirror>\n'
+              '  </mirrors>\n'
+              '  <profiles>\n'
+              '    <profile>\n'
+              '      <id>ci-retries</id>\n'
+              '      <activation><activeByDefault>true</activeByDefault></activation>\n'
+              '      <properties>\n'
+              '        <aether.connector.basic.threads>2</aether.connector.basic.threads>\n'
+              '        <aether.transport.http.retryHandler.count>6</aether.transport.http.retryHandler.count>\n'
+              '        <aether.transport.http.retryHandler.interval>5000</aether.transport.http.retryHandler.interval>\n'
+              '        <aether.transport.http.retryHandler.serviceUnavailable>429,500,502,503,504</aether.transport.http.retryHandler.serviceUnavailable>\n'
+              '      </properties>\n'
+              '    </profile>\n'
+              '  </profiles>\n'
+              '</settings>\n',
+              encoding='utf-8',
+          )
+          PY
       - name: Cache Maven repository
         uses: actions/cache@v4
         with:
@@ -33,11 +66,5 @@ jobs:
       - run: python -m ruff check src tests scripts
       - run: python -m ruff format --check src tests scripts
       - run: python -c "from pathlib import Path; Path('.tmp').mkdir(exist_ok=True)"
-      - env:
-          MAVEN_OPTS: >-
-            -Daether.connector.basic.threads=2
-            -Daether.transport.http.retryHandler.count=6
-            -Daether.transport.http.retryHandler.interval=5000
-            -Daether.transport.http.retryHandler.serviceUnavailable=429,500,502,503,504
-        run: python -m pytest -q --basetemp=.tmp/pytest
+      - run: python -m pytest -q --basetemp=.tmp/pytest
       - run: python -m build --outdir .tmp/dist
