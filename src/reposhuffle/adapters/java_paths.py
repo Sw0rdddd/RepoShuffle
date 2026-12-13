@@ -8,13 +8,39 @@ from pathlib import Path
 
 from ..models import Inspection
 
+_TEXT_BLOCK = r'"""[\s\S]*?"""'
 _STRING = r'"(?:\\.|[^"\\])*"'
+_CHAR = r"'(?:\\.|[^'\\])'"
 _CALL = re.compile(
     r"(?:new\s+(?:java\.io\.)?File|(?:java\.nio\.file\.)?(?:Paths\.get|Path\.of))\s*\(([^()]*)\)"
 )
 _DECLARATION = re.compile(r"\b(?:File|Path|String|var)\s+([\w$]+)\s*=\s*([^;]+);")
 _TOKEN = re.compile(_STRING + r"|[\w$]+")
-_COMMENT = re.compile(_STRING + r"|//[^\r\n]*|/\*.*?\*/", re.DOTALL)
+_LEXER = re.compile(_TEXT_BLOCK + r"|" + _STRING + r"|" + _CHAR + r"|//[^\r\n]*|/\*[\s\S]*?\*/")
+_ANCHOR_SUFFIXES = {".java", ".kt", ".groovy"}
+
+
+def _decode_string(literal: str) -> str | None:
+    if literal.startswith('"""'):
+        return literal[3:-3]
+    try:
+        return json.loads(literal)
+    except ValueError:
+        body = literal[1:-1]
+        return body.replace(r"\'", "'").replace(r"\s", " ").replace(r"\\", "\\")
+
+
+def _strip_comments(text: str) -> str:
+    def keep(match: re.Match[str]) -> str:
+        token = match[0]
+        if token.startswith(("/*", "//")):
+            return " "
+        if token.startswith("'"):
+            # Replace char literals like '"' so later string scans never desync.
+            return "' '"
+        return token
+
+    return _LEXER.sub(keep, text)
 
 
 def overlay_anchors(inspection: Inspection, projects: dict[Path, str]) -> set[str]:
@@ -53,7 +79,10 @@ def source_anchors(inspection: Inspection, projects: dict[Path, str]) -> set[str
         names.setdefault(Path(candidate).name, []).append(candidate)
     anchors = set()
     for record in inspection.files:
-        if not record.path.endswith(".java") or record.reason == "matched .gitignore rule":
+        if (
+            Path(record.path).suffix.lower() not in _ANCHOR_SUFFIXES
+            or record.reason == "matched .gitignore rule"
+        ):
             continue
         path = inspection.source / record.path
         owners = [project for project in projects if path.is_relative_to(project)]
@@ -64,28 +93,25 @@ def source_anchors(inspection: Inspection, projects: dict[Path, str]) -> set[str
             text = path.read_text(encoding="utf-8-sig")
         except UnicodeError:
             continue
-        text = _COMMENT.sub(lambda match: match[0] if match[0].startswith('"') else " ", text)
-        for literal in re.finditer(_STRING, text):
-            try:
-                value = json.loads(literal[0])
-            except ValueError:
+        text = _strip_comments(text)
+        for literal in re.finditer(_TEXT_BLOCK + r"|" + _STRING, text):
+            value = _decode_string(literal[0])
+            if value is None:
                 continue
-            suffix = value.replace("\\", "/").lstrip("/")
-            if suffix.endswith(".java"):
-                anchors.update(
-                    candidate
-                    for candidate in names.get(suffix.rsplit("/", 1)[-1], [])
-                    if (candidate == suffix or candidate.endswith("/" + suffix))
-                    and (inspection.source / candidate).is_relative_to(project)
-                )
+            for line in value.splitlines() or [value]:
+                suffix = line.strip().replace("\\", "/").lstrip("/")
+                if suffix.endswith(".java"):
+                    anchors.update(
+                        candidate
+                        for candidate in names.get(suffix.rsplit("/", 1)[-1], [])
+                        if (candidate == suffix or candidate.endswith("/" + suffix))
+                        and (inspection.source / candidate).is_relative_to(project)
+                    )
         values: dict[str, str] = {}
 
         def argument(token: str, values=values) -> str | None:
             if token.startswith('"'):
-                try:
-                    return json.loads(token)
-                except ValueError:
-                    return None
+                return _decode_string(token)
             return values.get(token)
 
         def resolve(expression: str, project=project, argument=argument) -> Path | None:

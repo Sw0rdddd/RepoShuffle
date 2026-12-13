@@ -60,3 +60,17 @@
 | 忽略配置阻塞规划 | 构建发现使用公共遍历的忽略上下文，不解析被忽略的 POM/Gradle 配置；原样保留忽略文件及其数据目录。覆盖 Maven、Gradle 以及重新包含有效子项目而忽略父 POM 的场景。 |
 
 新增回归在修复前确认四类原始行为失败，修复后通过；生产源码、测试和版本常量均已修改，不以文档变更替代修复。
+
+## 0.6.0 全面代码审查与修复
+
+对 `0.5.0` 全仓库开展只读静态审查后，在 `0.6.0` 中一次性修复以下问题并补齐回归测试（详细环境与验证计数见 [0.6.0 验证记录](evaluation-0.6.0.md)）：
+
+| 类别 | 问题与修复 |
+| --- | --- |
+| 目录排除误伤 | `EXCLUDED_DIRS` 原本在任意深度无条件排除 `env`/`venv`，会静默丢失 `pkg/env` 或 `com/demo/env` 源码包；改为按 `pyvenv.cfg`/`bin/activate`/`Scripts/activate`/`conda-meta` 特征识别虚拟环境。 |
+| 路径匹配与保护 | `matches()` 改用标准 glob 转换，支持零层 `**`、单层 `*` 和 Windows 反斜杠规范化；修复 `--include` 绕过非包目录下 `test_*.py`/`*_test.py` 保护的问题。 |
+| 编码与路径安全 | 统一 `paths.py` 的 `load_toml`（UTF-8 BOM 兼容）和 `is_safe_relative_path`（前置到规划期）；`.gitignore` 和 `build.gradle` 非 UTF-8 编码改为受控错误/诊断，不再向 CLI 泄漏未捕获异常。 |
+| Python 静态路径求值 | 修复 `references.py` 漏处理 `FormattedValue`（f-string）、多参数 `Path(a, b, c)` 截断及相对路径 `resolve()`/`abspath()` 按工具 CWD 解析的 Bug；补齐 `parents[n]`、`with_name`/`with_suffix`、`open(file=...)` 和 `list[Path]`。 |
+| Python 构建与运行时 | 兼容 Poetry 2.0+ 纯 `[project]`、`setup.py` 元组 `packages` 与 PEP 263 编码、`pyproject.toml` + `setup.cfg` 混用及 Hatch `[tool.hatch.version] path` 锚点；修复 `bootstrap` 单行 `__future__` 偏移、生成名大小写敏感冲突；`runtime.py` 改用 `sys.path_hooks` 抵御 `sys.path_importer_cache.clear()`，并修复 `install_aliases` 去重与 `.` 边界检查。 |
+| Java Maven/Gradle 泛化 | `maven-compiler-plugin` 按生产 `compile` execution 聚合校验（兼容 Java 8 + `module-info.java`），`_ant_match` 支持尾随 `/` 与前导 `/`；支持同仓父 POM 继承与本地属性展开；Gradle 扫描剥离注释及非生产块；`java_paths.py` 修复 `'"'` 与文本块 `"""..."""` 词法并覆盖 `.kt`/`.groovy`；`java_build.py` 防止 execution 覆盖插件级 `sourceFileIncludes`；新增 `reposhuffle.toml` 的 `java.build-system` 消解双构建系统歧义。 |
+| 文档与发布优化 | 修复 Markdown 单行三反引号行内代码误开围栏及未闭合 HTML 过度屏蔽；`output.py` 发布未变更磁盘后备文件采用单次读盘双写镜像校验，并兼容 Python 3.12+ `shutil.rmtree(..., onexc=...)`；清理重复工具函数与死代码。 |

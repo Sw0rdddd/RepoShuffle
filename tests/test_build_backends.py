@@ -153,3 +153,77 @@ def test_setup_cfg_find_and_version_anchor(project):
     plan = build_plan(source)
     assert plan.mapping["lib/demo/version.py"] == "lib/demo/version.py"
     assert b"_internal_code" in plan.contents["setup.cfg"]
+
+
+def test_poetry_pep621_and_utf8_bom(project):
+    source = project(
+        {
+            "pyproject.toml": (
+                '\ufeff[build-system]\nrequires=["poetry-core>=2"]\n'
+                'build-backend="poetry.core.masonry.api"\n'
+                '[project]\nname="demo"\nversion="1.0"\n'
+            ),
+            "src/demo/__init__.py": "",
+            "src/demo/worker.py": "VALUE=1\n",
+            "src/peer/__init__.py": "",
+            "src/peer/worker.py": "VALUE=2\n",
+        }
+    )
+    plan = build_plan(source, seed=42)
+    assert plan.ok, plan.to_dict()
+
+
+def test_hatch_version_path_anchor(project):
+    source = project(
+        {
+            "pyproject.toml": (
+                '[build-system]\nrequires=["hatchling"]\nbuild-backend="hatchling.build"\n'
+                '[project]\nname="demo"\ndynamic=["version"]\n'
+                '[tool.hatch.version]\npath="src/demo/_version.py"\n'
+            ),
+            "src/demo/__init__.py": "",
+            "src/demo/_version.py": '__version__ = "1.0"\n',
+            "src/demo/worker.py": "VALUE=1\n",
+        }
+    )
+    plan = build_plan(source, seed=42)
+    assert plan.ok, plan.to_dict()
+    assert plan.mapping["src/demo/_version.py"] == "src/demo/_version.py"
+    assert plan.mapping["src/demo/worker.py"] != "src/demo/worker.py"
+
+
+def test_setup_py_tuple_packages_and_latin1_encoding(project):
+    source = project(
+        {
+            "setup.py": (
+                b"# -*- coding: latin-1 -*-\n"
+                b"# caf\xe9\n"
+                b"from setuptools import setup\n"
+                b"setup(name='demo', version='1.0', packages=('demo',))\n"
+            ),
+            "demo/__init__.py": "",
+            "demo/worker.py": "VALUE=1\n",
+        }
+    )
+    plan = build_plan(source, seed=42)
+    assert plan.ok, plan.to_dict()
+    assert b"list(('demo',))" in plan.contents["setup.py"]
+
+
+def test_pyproject_py_modules_mixed_with_setup_cfg_finder(project):
+    source = project(
+        {
+            "pyproject.toml": (
+                '[build-system]\nrequires=["setuptools>=68"]\n'
+                'build-backend="setuptools.build_meta"\n'
+                '[tool.setuptools]\npy-modules=["helper"]\n'
+            ),
+            "setup.cfg": "[options]\npackages=find:\n[options.packages.find]\ninclude=demo*\n",
+            "helper.py": "H=1\n",
+            "demo/__init__.py": "",
+            "demo/worker.py": "W=2\n",
+        }
+    )
+    plan = build_plan(source, seed=42)
+    assert plan.ok, plan.to_dict()
+    assert b"_internal_code" in plan.contents["setup.cfg"]

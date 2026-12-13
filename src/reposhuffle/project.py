@@ -11,12 +11,9 @@ from pathlib import Path, PurePosixPath
 
 import libcst as cst
 
-try:
-    import tomllib
-except ImportError:  # Python 3.10
-    import tomli as tomllib
-
 from .models import Diagnostic, Plan, ShuffleError
+from .paths import load_toml
+from .rewrite import decode_python, insertion_offset
 
 PRESERVED_DIRS = {
     "tests",
@@ -49,7 +46,7 @@ def _setup_config(source: Path) -> configparser.ConfigParser:
     path = source / "setup.cfg"
     if path.is_file():
         try:
-            parser.read_string(path.read_text(encoding="utf-8"))
+            parser.read_string(path.read_text(encoding="utf-8-sig"))
         except (configparser.Error, UnicodeError) as exc:
             raise ShuffleError(f"Invalid setup.cfg: {exc}") from exc
     return parser
@@ -61,10 +58,7 @@ def _items(value: str) -> list[str]:
 
 def read_config(source: Path) -> dict:
     path = source / "pyproject.toml"
-    try:
-        config = tomllib.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
-    except (ValueError, UnicodeError) as exc:
-        raise ShuffleError(f"Invalid pyproject.toml: {exc}") from exc
+    config = load_toml(path, "pyproject.toml") if path.is_file() else {}
     # Normalize declarative setuptools metadata without executing setup.py.
     legacy = _setup_config(source)
     if legacy.has_section("options"):
@@ -129,6 +123,15 @@ def discover(
         .get("wheel", {})
         .get("packages", [])
     )
+    explicit_names: set[str] = set()
+    if isinstance(declared, list):
+        explicit_names.update(item.split(".", 1)[0] for item in declared if isinstance(item, str))
+    for item in explicit:
+        if isinstance(item, dict) and isinstance(item.get("include"), str):
+            explicit_names.add(item["include"].split("/", 1)[0])
+    for item in hatch_packages:
+        if isinstance(item, str):
+            explicit_names.add(PurePosixPath(item).name)
     if configured_where:
         # An explicit setuptools source root is authoritative. Adding the
         # default root as well would expose the same directory as both
@@ -136,7 +139,12 @@ def discover(
         bases = configured_where
     elif package_dirs:
         default = package_dirs.get("")
-        bases = [default] if default else []
+        if default:
+            bases = [default]
+        elif explicit_names - set(package_dirs):
+            bases = ["."]
+        else:
+            bases = []
     elif explicit:
         bases = [item.get("from", ".") for item in explicit]
     elif hatch_packages:
@@ -163,11 +171,13 @@ def discover(
         for child in sorted(base.iterdir()):
             if not child.is_dir() or child.is_symlink() or child.name.startswith("."):
                 continue
-            if not prefix and child.name in PRESERVED_DIRS:
+            if child.resolve() in mapped:
+                continue
+            if not prefix and child.name in PRESERVED_DIRS and child.name not in explicit_names:
                 continue
             if not identifier(child.name):
                 continue
-            name = mapped.get(child.resolve(), prefix + child.name)
+            name = prefix + child.name
             if (child / "__init__.py").is_file():
                 package(child, name, area)
             else:
@@ -179,13 +189,10 @@ def discover(
             path = (source / raw).resolve()
             if not path.is_relative_to(source) or not path.is_dir():
                 raise ShuffleError(f"Source directory must exist inside the project: {raw}")
-            if (path / "__init__.py").is_file():
+            if path != source and (path / "__init__.py").is_file():
                 if not identifier(path.name):
                     raise ShuffleError(f"Invalid package directory: {raw}")
                 package(path, path.name, path)
-            elif path.name in {"src", "."} or path == source:
-                walk_packages(path)
-                scripts.append(path.relative_to(source).as_posix())
             else:
                 walk_packages(path)
                 scripts.append(path.relative_to(source).as_posix())
@@ -219,13 +226,18 @@ def discover(
             and path.name not in (PRESERVED_DIRS - {"scripts", "tools"})
         ]
 
-    # Static build frontends read these modules without importing dependencies.
+    # Static build frontends read these modules/files without importing dependencies.
     anchors: dict[str, str] = {}
     dynamic = setuptools.get("dynamic", {})
     for value in dynamic.values():
         attr = value.get("attr") if isinstance(value, dict) else None
         if isinstance(attr, str):
             anchors[attr.rpartition(".")[0]] = "build metadata attribute"
+    hatch_version = tools.get("hatch", {}).get("version", {})
+    if isinstance(hatch_version, dict) and isinstance(hatch_version.get("path"), str):
+        version_path = (source / hatch_version["path"]).resolve()
+        if version_path.is_relative_to(source):
+            anchors[version_path.relative_to(source).as_posix()] = "build metadata version path"
     if isinstance(declared, list):
         allowed = set(declared)
         packages = {
@@ -301,15 +313,16 @@ def _include_setup_packages(plan: Plan, additions: set[str]) -> None:
     data = plan.contents["setup.py"]
     try:
         module = cst.parse_module(data)
-    except (cst.ParserSyntaxError, UnicodeError) as exc:
+        text = decode_python(data)
+    except (cst.ParserSyntaxError, UnicodeError, LookupError) as exc:
         plan.diagnostics.append(Diagnostic("SETUP_SYNTAX", "setup.py", str(exc)))
         return
     name = "_internal_storage_packages"
-    while name in data.decode("utf-8"):
+    while name in text:
         name += "_"
     changed = False
     setup_calls = set()
-    for node in ast.walk(ast.parse(module.code)):
+    for node in ast.walk(ast.parse(data)):
         if isinstance(node, ast.ImportFrom) and node.module in {"setuptools", "distutils.core"}:
             setup_calls.update(
                 alias.asname or alias.name for alias in node.names if alias.name == "setup"
@@ -330,7 +343,7 @@ def _include_setup_packages(plan: Plan, additions: set[str]) -> None:
             for argument in updated_node.args:
                 if argument.keyword and argument.keyword.value == "packages":
                     value = cst.BinaryOperation(
-                        left=cst.parse_expression(f"({module.code_for_node(argument.value)})"),
+                        left=cst.parse_expression(f"list({module.code_for_node(argument.value)})"),
                         operator=cst.Add(),
                         right=cst.Name(name),
                     )
@@ -344,23 +357,7 @@ def _include_setup_packages(plan: Plan, additions: set[str]) -> None:
         return
     assignment = cst.parse_statement(f"{name} = {sorted(additions)!r}\n")
     body = list(transformed.body)
-    offset = 0
-    if body and isinstance(body[0], cst.SimpleStatementLine):
-        first = body[0].body[0]
-        if isinstance(first, cst.Expr) and isinstance(
-            first.value, (cst.SimpleString, cst.ConcatenatedString)
-        ):
-            offset = 1
-    while (
-        offset < len(body)
-        and isinstance(body[offset], cst.SimpleStatementLine)
-        and all(
-            isinstance(node, cst.ImportFrom)
-            and cst.helpers.get_full_name_for_node(node.module) == "__future__"
-            for node in body[offset].body
-        )
-    ):
-        offset += 1
+    offset = insertion_offset(body)
     plan.contents["setup.py"] = transformed.with_changes(
         body=body[:offset] + [assignment] + body[offset:]
     ).bytes
@@ -375,7 +372,7 @@ def _include_backend_storage(plan: Plan, backend: str, storage: set[PurePosixPat
         return
     import tomlkit
 
-    document = tomlkit.parse(plan.contents["pyproject.toml"].decode("utf-8"))
+    document = tomlkit.parse(plan.contents["pyproject.toml"].decode("utf-8-sig"))
     zones = {path for path in storage if not any(parent in storage for parent in path.parents)}
     for zone in sorted(zones):
         logical = next(iter(_logical_storage_packages(plan, {zone})), None)
@@ -388,8 +385,8 @@ def _include_backend_storage(plan: Plan, backend: str, storage: set[PurePosixPat
             # Force-including them again makes Hatch reject duplicate wheel entries.
             continue
         if backend.startswith("poetry.core."):
-            poetry = document["tool"]["poetry"]
-            if "packages" not in poetry:
+            poetry = document.get("tool", {}).get("poetry")
+            if not isinstance(poetry, dict) or "packages" not in poetry:
                 # Poetry's implicit project package already includes internal storage.
                 continue
             entry = {"include": zone.name}
@@ -443,15 +440,17 @@ def include_storage_packages(plan: Plan) -> None:
         return
     pyproject = plan.contents.get("pyproject.toml")
     pyproject_settings = (
-        tomllib.loads(pyproject.decode("utf-8")).get("tool", {}).get("setuptools", {})
+        load_toml(plan.inspection.source / "pyproject.toml", "pyproject.toml")
+        .get("tool", {})
+        .get("setuptools", {})
         if pyproject
         else {}
     )
-    if (
-        "packages" not in pyproject_settings
-        and "py-modules" not in pyproject_settings
-        and "setup.cfg" in plan.contents
-    ):
+    use_setup_cfg = "setup.cfg" in plan.contents and (
+        ("packages" not in pyproject_settings and declared is not None)
+        or ("packages" not in pyproject_settings and "py-modules" not in pyproject_settings)
+    )
+    if use_setup_cfg:
         legacy = _setup_config(plan.inspection.source)
         if isinstance(declared, dict):
             section, key = "options.packages.find", "include"
@@ -474,11 +473,11 @@ def include_storage_packages(plan: Plan) -> None:
         return
     import tomlkit
 
-    document = tomlkit.parse(plan.contents["pyproject.toml"].decode("utf-8"))
-    table = document["tool"]["setuptools"]
+    document = tomlkit.parse(plan.contents["pyproject.toml"].decode("utf-8-sig"))
+    table = document.setdefault("tool", {}).setdefault("setuptools", {})
     if isinstance(declared, dict):
         # Preserve an existing finder when py-modules and package discovery coexist.
-        finder = table["packages"]["find"]
+        finder = table.setdefault("packages", {}).setdefault("find", {})
         if "include" not in finder:
             finder["include"] = ["*"]
         patterns = finder["include"]

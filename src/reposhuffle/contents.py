@@ -30,12 +30,19 @@ def file_hash(path: Path) -> tuple[str, int]:
     return digest.hexdigest(), size
 
 
-def copy_verified(source: Path, target: Path, expected: str) -> None:
+def copy_verified(source: Path, target: Path, expected: str, *, also: Path | None = None) -> None:
     digest = hashlib.sha256()
     with source.open("rb") as reader, target.open("wb") as writer:
-        while chunk := reader.read(1024 * 1024):
-            digest.update(chunk)
-            writer.write(chunk)
+        if also is None:
+            while chunk := reader.read(1024 * 1024):
+                digest.update(chunk)
+                writer.write(chunk)
+        else:
+            with also.open("wb") as mirror:
+                while chunk := reader.read(1024 * 1024):
+                    digest.update(chunk)
+                    writer.write(chunk)
+                    mirror.write(chunk)
     if digest.hexdigest() != expected:
         raise ShuffleError("Input changed while writing snapshots.")
 

@@ -13,18 +13,22 @@ from dataclasses import asdict
 from importlib.metadata import version
 from pathlib import Path, PurePosixPath
 
-from .contents import SnapshotContents, copy_verified, digest
+from .contents import DeferredFile, SnapshotContents, copy_verified, digest
 from .inventory import read_inventory
 from .models import VERSION, Inspection, Plan, ShuffleError
+from .paths import is_safe_relative_path
 
 
 def _remove_tree(path: Path) -> None:
-    def writable_retry(function, filename, error):
+    def writable_retry(function, filename, _error):
         os.chmod(filename, stat.S_IWRITE | stat.S_IREAD)
         function(filename)
 
     if path.exists():
-        shutil.rmtree(path, onerror=writable_retry)
+        if sys.version_info >= (3, 12):
+            shutil.rmtree(path, onexc=writable_retry)
+        else:
+            shutil.rmtree(path, onerror=writable_retry)
 
 
 def _copy_entry(source: Path, target: Path) -> None:
@@ -101,8 +105,7 @@ def apply_plan(plan: Plan, output: str | Path | None = None) -> Path:
     if set(plan.contents) != expected_targets:
         raise ShuffleError("Plan has incomplete rendered contents.")
     for path in [*plan.mapping, *expected_targets, *plan.inspection.directories, *plan.directories]:
-        parsed = PurePosixPath(path)
-        if parsed.is_absolute() or ".." in parsed.parts or "\\" in path or ":" in path:
+        if not is_safe_relative_path(path):
             raise ShuffleError("Plan contains an unsafe output path.")
     temporary = Path(tempfile.mkdtemp(prefix=".reposhuffle-", dir=destination.parent))
     try:
@@ -120,19 +123,37 @@ def apply_plan(plan: Plan, output: str | Path | None = None) -> Path:
         for directory in sorted(output_directories):
             (shuffled / directory).mkdir()
         modes: dict[str, int] = {}
+        written_shuffled: set[str] = set()
+        deferred_entries = (
+            plan.contents._entries if isinstance(plan.contents, SnapshotContents) else {}
+        )
         for record in plan.inspection.files:
             src = source / record.path
             metadata = src.lstat()
             if not stat.S_ISREG(metadata.st_mode):
                 raise ShuffleError("Input changed while writing snapshots.")
             mode = stat.S_IMODE(metadata.st_mode)
+            mapped = plan.mapping[record.path]
+            mirror = None
+            entry = deferred_entries.get(mapped)
+            if (
+                isinstance(entry, DeferredFile)
+                and entry.source == src
+                and entry.sha256 == record.sha256
+            ):
+                mirror = shuffled / mapped
+                written_shuffled.add(mapped)
             target = original / record.path
-            copy_verified(src, target, record.sha256)
+            copy_verified(src, target, record.sha256, also=mirror)
             target.chmod(mode)
-            modes[plan.mapping[record.path]] = mode
+            if mirror is not None:
+                mirror.chmod(mode)
+            modes[mapped] = mode
             if record.path in plan.contents:
                 modes[record.path] = mode
         for relative in sorted(plan.contents):
+            if relative in written_shuffled:
+                continue
             target = shuffled / relative
             if isinstance(plan.contents, SnapshotContents):
                 plan.contents.write_to(relative, target)

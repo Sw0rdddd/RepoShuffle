@@ -321,3 +321,56 @@ def test_cache_and_vcs_files_excluded(project):
     result = inspect_project(source)
     assert [f.path for f in result.files] == ["main.py"]
     assert result.excluded == [".git/", ".venv/", "__pycache__/"]
+
+
+def test_env_source_package_kept_while_real_virtualenv_excluded(project):
+    source = project(
+        {
+            "demo/__init__.py": "",
+            "demo/env/__init__.py": "",
+            "demo/env/settings.py": "VALUE=1\n",
+            "env/pyvenv.cfg": "home = /usr/bin\n",
+            "env/bin/activate": "",
+        }
+    )
+    plan = build_plan(source, seed=42)
+    assert plan.ok, plan.to_dict()
+    assert "env/" in plan.inspection.excluded
+    assert "demo/env/settings.py" in plan.mapping
+    assert plan.mapping["demo/env/settings.py"] != "demo/env/settings.py"
+
+
+def test_glob_zero_depth_windows_slashes_and_test_file_protection(project):
+    source = project(
+        {
+            "backend/app.py": "VALUE=1\n",
+            "backend/sub/worker.py": "VALUE=2\n",
+            "backend/test_app.py": "assert True\n",
+            "backend/app_test.py": "assert True\n",
+        }
+    )
+    plan = build_plan(source, include=[r"backend\**\*.py"], seed=42)
+    assert plan.ok, plan.to_dict()
+    assert plan.mapping["backend/app.py"] != "backend/app.py"
+    assert plan.mapping["backend/sub/worker.py"] != "backend/sub/worker.py"
+    assert plan.mapping["backend/test_app.py"] == "backend/test_app.py"
+    assert plan.mapping["backend/app_test.py"] == "backend/app_test.py"
+
+
+def test_case_insensitive_generated_names_and_same_line_future_bootstrap(project, run_module):
+    source = project(
+        {
+            "demo/__init__.py": "from __future__ import annotations; VALUE = 1\n",
+            "demo/_INTERNAL_aliases.py": "X = 1\n",
+            "demo/sub/__INIT__.py": "Y = 2\n",
+            "demo/ns/mod.py": "Z = 3\n",
+            "demo/ns/_INTERNAL_resources.py": "R = 4\n",
+            "main.py": "import demo, demo._INTERNAL_aliases, demo.ns.mod, demo.sub.__INIT__; print(demo.VALUE, demo._INTERNAL_aliases.X, demo.ns.mod.Z, demo.sub.__INIT__.Y)\n",
+        }
+    )
+    plan = build_plan(source, mode="random", seed=42)
+    assert plan.ok, plan.to_dict()
+    from reposhuffle import apply_plan
+
+    output = apply_plan(plan)
+    assert run_module(output / "shuffled", "main") == "1 1 3 2\n"

@@ -54,14 +54,17 @@ class AliasFinder(importlib.abc.MetaPathFinder):
 
 
 def install_aliases(storage, aliases, logical_storage=None):
-    prefix = (
-        storage[: -len(logical_storage)]
-        if logical_storage and storage.endswith(logical_storage)
-        else ""
-    )
-    sys.meta_path.insert(
-        0, AliasFinder({storage + "." + suffix: prefix + name for suffix, name in aliases.items()})
-    )
+    if logical_storage and storage == logical_storage:
+        prefix = ""
+    elif logical_storage and storage.endswith("." + logical_storage):
+        prefix = storage[: -len(logical_storage)]
+    else:
+        prefix = ""
+    mapping = {storage + "." + suffix: prefix + name for suffix, name in aliases.items()}
+    for finder in sys.meta_path:
+        if isinstance(finder, AliasFinder) and finder.aliases == mapping:
+            return
+    sys.meta_path.insert(0, AliasFinder(mapping))
 
 
 class ResourceReader(TraversableResources):
@@ -179,6 +182,16 @@ class PackagePath(importlib.abc.PathEntryFinder):
         yield from ((prefix + name, package) for name, package in sorted(found.items()))
 
 
+_PACKAGE_PATHS = {}
+
+
+def _package_path_hook(path):
+    entry = _PACKAGE_PATHS.get(path)
+    if entry is None:
+        raise ImportError(path)
+    return entry
+
+
 class ModuleFinder(importlib.abc.MetaPathFinder):
     def __init__(self, root, base, routes, private_prefix):
         self.root = root
@@ -188,7 +201,11 @@ class ModuleFinder(importlib.abc.MetaPathFinder):
 
     def path(self, package, directory, namespace=False):
         path = str(directory)
-        sys.path_importer_cache[path] = PackagePath(self, package, directory)
+        entry = PackagePath(self, package, directory)
+        _PACKAGE_PATHS[path] = entry
+        if _package_path_hook not in sys.path_hooks:
+            sys.path_hooks.insert(0, _package_path_hook)
+        sys.path_importer_cache[path] = entry
         if namespace:
             return RoutedNamespacePath(package, directory)
         previous = getattr(sys.modules.get(package), "__path__", [])

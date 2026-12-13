@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import fnmatch
 import os
+import re
 from collections.abc import Callable
 from pathlib import Path
 
@@ -17,8 +17,6 @@ EXCLUDED_DIRS = {
     ".hg",
     ".svn",
     ".venv",
-    "venv",
-    "env",
     "__pycache__",
     ".pytest_cache",
     ".mypy_cache",
@@ -33,17 +31,70 @@ EXCLUDED_DIRS = {
 }
 
 
+def _glob_to_regex(pattern: str) -> str:
+    parts = pattern.split("/")
+    expression: list[str] = []
+    for index, part in enumerate(parts):
+        if part == "**":
+            expression.append(".*" if index == len(parts) - 1 else "(?:[^/]+/)*")
+            continue
+        piece: list[str] = []
+        i = 0
+        while i < len(part):
+            char = part[i]
+            if char == "*":
+                piece.append("[^/]*")
+            elif char == "?":
+                piece.append("[^/]")
+            elif char == "[":
+                end = part.find("]", i + 1)
+                if end == -1:
+                    piece.append(re.escape(char))
+                else:
+                    group = part[i + 1 : end]
+                    if group.startswith("!"):
+                        group = "^" + group[1:]
+                    piece.append(f"[{group}]")
+                    i = end
+            else:
+                piece.append(re.escape(char))
+            i += 1
+        expression.append("".join(piece))
+        if index != len(parts) - 1:
+            expression.append("/")
+    return "".join(expression)
+
+
 def matches(path: str, patterns: list[str]) -> bool:
-    return any(
-        path == pattern.rstrip("/")
-        or path.startswith(pattern.rstrip("/") + "/")
-        or fnmatch.fnmatchcase(path, pattern)
-        for pattern in patterns
-    )
+    for raw in patterns:
+        pattern = raw.replace("\\", "/")
+        while pattern.startswith("./"):
+            pattern = pattern[2:]
+        trimmed = pattern.rstrip("/")
+        if not trimmed:
+            continue
+        if (
+            path == trimmed
+            or path.startswith(trimmed + "/")
+            or re.fullmatch(_glob_to_regex(pattern), path) is not None
+        ):
+            return True
+    return False
 
 
 def _walk_error(error: OSError) -> None:
     raise error
+
+
+def _is_virtualenv(path: Path) -> bool:
+    """Recognise Python/Conda virtual environments without hiding source packages named env."""
+    return (
+        (path / "pyvenv.cfg").is_file()
+        or (path / "conda-meta").is_dir()
+        or (path / "bin/activate").is_file()
+        or (path / "Scripts/activate").is_file()
+        or (path / "Scripts/activate.bat").is_file()
+    )
 
 
 def _generated_build(path: Path) -> bool:
@@ -97,14 +148,12 @@ def _walk_tree(
         scopes = list(inherited)
         ignore_file = directory / ".gitignore"
         if not blocked and ignore_file.is_file() and not ignore_file.is_symlink():
-            scopes.append(
-                (
-                    directory,
-                    GitIgnoreSpec.from_lines(
-                        ignore_file.read_text(encoding="utf-8-sig").splitlines()
-                    ),
-                )
-            )
+            try:
+                lines = ignore_file.read_text(encoding="utf-8-sig").splitlines()
+            except UnicodeError as exc:
+                rel_ignore = ignore_file.relative_to(source).as_posix()
+                raise ShuffleError(f"Invalid UTF-8 in {rel_ignore}: {exc}") from exc
+            scopes.append((directory, GitIgnoreSpec.from_lines(lines)))
 
         kept = []
         for name in sorted(dirs):
@@ -116,6 +165,7 @@ def _walk_tree(
             if (
                 rel in result.inventory_excludes
                 or name in EXCLUDED_DIRS
+                or (name in {"venv", "env"} and _is_virtualenv(path))
                 or name.endswith(".egg-info")
                 or (directory == source and name in {"build", "dist"} and _generated_build(path))
             ):
@@ -149,6 +199,34 @@ def _walk_tree(
     result.directories.sort()
     result.excluded.sort()
     return sorted(paths, key=lambda p: p.relative_to(source).as_posix()), ignored
+
+
+def record_case_collisions(result: Inspection, paths: list[Path]) -> None:
+    """Detect case-insensitive collisions across all directories and regular files."""
+    seen: dict[str, str] = {}
+    for directory in result.directories:
+        folded = directory.casefold()
+        if folded in seen:
+            result.diagnostics.append(
+                Diagnostic(
+                    "CASE_COLLISION",
+                    directory,
+                    f"Conflicts with {seen[folded]} on case-insensitive filesystems.",
+                )
+            )
+        seen[folded] = directory
+    for path in paths:
+        rel = path.relative_to(result.source).as_posix()
+        folded = rel.casefold()
+        if folded in seen:
+            result.diagnostics.append(
+                Diagnostic(
+                    "CASE_COLLISION",
+                    rel,
+                    f"Conflicts with {seen[folded]} on case-insensitive filesystems.",
+                )
+            )
+        seen[folded] = rel
 
 
 def read_inventory(source: Path, *, inventory_excludes: list[str] | None = None) -> Inspection:

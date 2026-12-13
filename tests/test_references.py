@@ -148,3 +148,34 @@ def test_data_reads_do_not_prevent_moving_source(project):
     assert plan.ok, plan.to_dict()
     assert plan.mapping["demo/reader.py"] != "demo/reader.py"
     assert plan.mapping["demo/data.json"] == "demo/data.json"
+
+
+def test_fstring_multiarg_path_parents_and_relative_resolve_anchors(project):
+    source = project(
+        {
+            "demo/__init__.py": "",
+            "demo/fstr_target.py": "A=1\n",
+            "demo/multi_target.py": "B=2\n",
+            "demo/parents_target.py": "C=3\n",
+            "demo/relative_target.py": "D=4\n",
+            "demo/worker.py": "E=5\n",
+            "tests/sub/test_paths.py": (
+                "from pathlib import Path\n"
+                "BASE = Path(__file__).parents[2]\n"
+                "open(f'{BASE}/demo/fstr_target.py').read()\n"
+                "Path(BASE, 'demo', 'multi_target.py').read_text()\n"
+                "(Path(__file__).parents[2] / 'demo' / 'parents_target.py').read_text()\n"
+                "Path('demo/relative_target.py').resolve().read_text()\n"
+            ),
+        }
+    )
+    plan = build_plan(source, seed=1)
+    assert plan.ok, plan.to_dict()
+    for anchored in (
+        "demo/fstr_target.py",
+        "demo/multi_target.py",
+        "demo/parents_target.py",
+        "demo/relative_target.py",
+    ):
+        assert plan.mapping[anchored] == anchored, anchored
+    assert plan.mapping["demo/worker.py"] != "demo/worker.py"

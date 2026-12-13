@@ -33,7 +33,7 @@ def parser() -> argparse.ArgumentParser:
     inspect.add_argument(
         "--max-depth",
         type=int,
-        default=3,
+        default=None,
         help="Maximum random-layout depth, 1–5 (default: 3); complexity decides how much is used.",
     )
     inspect.add_argument(
@@ -108,6 +108,10 @@ def main(argv: list[str] | None = None) -> int:
                 raise ShuffleError(
                     "--complexity requires --mode random; discovery-only inspect does not use it."
                 )
+            if args.seed is not None or args.max_depth is not None:
+                raise ShuffleError(
+                    "--seed and --max-depth require --mode; discovery-only inspect does not use them."
+                )
             result = inspect_project(
                 args.source,
                 language=args.language,
@@ -125,7 +129,7 @@ def main(argv: list[str] | None = None) -> int:
                 source_dirs=args.source_dirs,
                 mode=args.mode,
                 seed=args.seed,
-                max_depth=args.max_depth,
+                max_depth=3 if args.max_depth is None else args.max_depth,
                 complexity=args.complexity,
                 include=args.include,
                 exclude=args.exclude,
@@ -136,7 +140,7 @@ def main(argv: list[str] | None = None) -> int:
                 payload["output"] = str(apply_plan(result, args.output))
         print(json.dumps(payload, ensure_ascii=True, indent=2))
         return 0 if result.ok else 2
-    except (ShuffleError, OSError) as exc:
+    except (ShuffleError, OSError, UnicodeError) as exc:
         print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=True), file=sys.stderr)
         return 2
 

@@ -198,3 +198,11 @@ def test_invalid_encoding_and_ignored_documents_are_not_rewritten(project):
     assert plan.contents["docs/ignored.md"] == b"[source](../demo/worker.py)\n"
     assert any(d.rule == "DOCUMENTATION_ENCODING" for d in plan.diagnostics)
     assert any(d.path == "docs/ignored.md" and d.severity == "warning" for d in plan.diagnostics)
+
+
+def test_single_line_triple_backtick_and_unclosed_html_do_not_mask_following_links(project):
+    markdown = "```inline `` code```\nUse <T> generic syntax here.\n[real](demo/worker.py)\n"
+    source = project({"demo/__init__.py": "", "demo/worker.py": "VALUE=1\n", "README.md": markdown})
+    plan = build_plan(source, seed=42)
+    assert plan.ok
+    assert plan.mapping["demo/worker.py"].encode() in plan.contents["README.md"]

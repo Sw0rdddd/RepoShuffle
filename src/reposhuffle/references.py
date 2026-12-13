@@ -190,10 +190,30 @@ class _Evaluator:
             return None
         if isinstance(node, (ast.List, ast.Tuple)):
             values = [self.expression(item) for item in node.elts]
-            return values if all(isinstance(value, str) for value in values) else None
+            return values if all(isinstance(value, (str, Path)) for value in values) else None
+        if isinstance(node, ast.FormattedValue):
+            value = self.expression(node.value)
+            return str(value) if isinstance(value, (str, Path)) else None
         if isinstance(node, ast.JoinedStr):
             parts = [self.expression(value) for value in node.values]
             return "".join(parts) if all(isinstance(part, str) for part in parts) else None
+        if isinstance(node, ast.Subscript):
+            if (
+                isinstance(node.value, ast.Attribute)
+                and node.value.attr == "parents"
+                and isinstance(node.slice, ast.Constant)
+                and isinstance(node.slice.value, int)
+                and not isinstance(node.slice.value, bool)
+            ):
+                base = self.expression(node.value.value)
+                if isinstance(base, (str, Path)):
+                    parents = Path(base).parents
+                    index = node.slice.value
+                    if -len(parents) <= index < len(parents):
+                        return parents[index]
+            self.expression(node.value)
+            self.expression(node.slice)
+            return None
         if isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp)):
             for generator in node.generators:
                 self.expression(generator.iter)
@@ -213,7 +233,11 @@ class _Evaluator:
             value = (
                 self.expression(node.func.value) if isinstance(node.func, ast.Attribute) else None
             )
-            self.record(arguments[0] if arguments else value)
+            keyword = next(
+                (self.expression(kw.value) for kw in node.keywords if kw.arg == "file"),
+                None,
+            )
+            self.record(arguments[0] if arguments else (keyword if keyword is not None else value))
             return None
         if last in {"read_text", "read_bytes"}:
             value = (
@@ -241,8 +265,28 @@ class _Evaluator:
             self.record(value)
             self.dynamic = self.dynamic or not isinstance(value, (str, Path))
             return None
-        if name == "pathlib.Path":
-            return Path(str(arguments[0])) if arguments and arguments[0] is not None else None
+        if name in {
+            "pathlib.Path",
+            "pathlib.PosixPath",
+            "pathlib.WindowsPath",
+            "pathlib.PurePath",
+            "pathlib.PurePosixPath",
+        }:
+            if arguments and all(isinstance(value, (str, Path)) for value in arguments):
+                return Path(*(str(value) for value in arguments))
+            return None
+        if name == "str" and len(arguments) == 1 and isinstance(arguments[0], (str, Path)):
+            return str(arguments[0])
+        if last in {"with_name", "with_suffix"}:
+            base = (
+                self.expression(node.func.value) if isinstance(node.func, ast.Attribute) else None
+            )
+            if isinstance(base, (str, Path)) and arguments and isinstance(arguments[0], str):
+                try:
+                    return getattr(Path(base), last)(arguments[0])
+                except ValueError:
+                    return None
+            return None
         if last in {"enumerate", "reversed"} and arguments and isinstance(arguments[0], list):
             return (
                 list(enumerate(arguments[0]))
@@ -295,13 +339,23 @@ class _Evaluator:
             value = arguments[0] if arguments else None
             if not isinstance(value, (str, Path)):
                 return None
+            raw = str(value)
+            if last in {"abspath", "realpath"} and not os.path.isabs(raw):
+                return os.path.normpath(raw)
             function = getattr(os.path, last)
-            return function(str(value))
+            return function(raw)
         if last in {"resolve", "absolute"}:
             value = (
                 self.expression(node.func.value) if isinstance(node.func, ast.Attribute) else None
             )
-            return Path(value).resolve() if isinstance(value, (str, Path)) else None
+            if not isinstance(value, (str, Path)):
+                return None
+            candidate = Path(value)
+            return (
+                candidate.resolve()
+                if candidate.is_absolute()
+                else Path(os.path.normpath(str(candidate)))
+            )
         if isinstance(node.func, ast.Attribute):
             self.expression(node.func.value)
         for keyword in node.keywords:

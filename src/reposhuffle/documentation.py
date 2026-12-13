@@ -40,13 +40,16 @@ def _prose(text: str) -> str:
     fence = None
     html = False
     for line in text.splitlines(keepends=True):
-        marker = re.match(r"[ \t]*(?:(?:[-+*]|\d+[.)])[ \t]+)?(`{3,}|~{3,})", line)
+        marker = re.match(
+            r"[ \t]*(?:(?:[-+*]|\d+[.)])[ \t]+)?(?:(`{3,})[^`\r\n]*|(~{3,})[^\r\n]*)\r?\n?$",
+            line,
+        )
         if fence:
             lines.append(_blank(line))
             if re.match(rf"[ \t]*{re.escape(fence[0])}{{{len(fence)},}}[ \t]*\r?\n?$", line):
                 fence = None
         elif marker:
-            fence = marker[1]
+            fence = marker[1] or marker[2]
             lines.append(_blank(line))
         elif html or re.match(r" {0,3}</?[A-Za-z][\w-]*(?:\s|/?>)", line):
             # Conservatively mask an HTML block until a blank line.
@@ -58,7 +61,7 @@ def _prose(text: str) -> str:
             lines.append(line)
     text = "".join(lines)
     text = re.sub(
-        r"<([A-Za-z][\w-]*)\b[^>]*>[\s\S]*?</\1\s*>",
+        r"<([A-Za-z][\w-]*)\b[^>]*>[^\n]*?</\1\s*>",
         lambda match: _blank(match[0]),
         text,
     )

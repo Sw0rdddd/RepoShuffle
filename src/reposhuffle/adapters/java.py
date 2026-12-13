@@ -14,15 +14,11 @@ import xml.etree.ElementTree as ET
 from dataclasses import replace
 from pathlib import Path, PurePosixPath
 
-try:
-    import tomllib
-except ImportError:
-    import tomli as tomllib
-
 from ..contents import SnapshotContents, file_hash
-from ..inventory import _walk_tree, matches
+from ..inventory import _walk_tree, matches, record_case_collisions
 from ..layout import NumberedLayout
 from ..models import Diagnostic, FileRecord, Inspection, Plan, ShuffleError, SourceUnit
+from ..paths import load_toml
 from ..transform import relocate, storage_prefix
 from .java_build import adapt_maven_plugins
 from .java_paths import overlay_anchors, source_anchors
@@ -41,16 +37,20 @@ _AUXILIARY = {
     "buildSrc",
     "build-logic",
 }
+_GRADLE_LEXER = re.compile(
+    r'"""[\s\S]*?"""|\'\'\'[\s\S]*?\'\'\'|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|//[^\r\n]*|/\*[\s\S]*?\*/'
+)
+_GRADLE_NON_PRODUCTION = re.compile(
+    r"(?:sourceSets\.test|tasks\.(?:named|withType)\s*\([^)]*(?:test|javadoc|checkstyle|spotbugs|pmd)[^)]*\)|"
+    r"\b(?:test|javadoc|testFixtures|checkstyle\w*|spotbugs\w*|pmd\w*))\s*\{"
+)
 
 
-def _configuration(source: Path) -> list[str] | None:
+def _configuration(source: Path) -> tuple[list[str] | None, str | None]:
     path = source / "reposhuffle.toml"
     if not path.is_file():
-        return None
-    try:
-        config = tomllib.loads(path.read_text(encoding="utf-8"))
-    except (ValueError, UnicodeError) as exc:
-        raise ShuffleError(f"Invalid reposhuffle.toml: {exc}") from exc
+        return None, None
+    config = load_toml(path, "reposhuffle.toml")
     section = config.get("java", {})
     if not isinstance(section, dict):
         raise ShuffleError("java must be a table in reposhuffle.toml")
@@ -61,7 +61,42 @@ def _configuration(source: Path) -> list[str] | None:
         or any(not isinstance(root, str) or not root or Path(root).is_absolute() for root in roots)
     ):
         raise ShuffleError("java.source-dirs must be a nonempty list of relative paths")
-    return roots
+    build_system = section.get("build-system")
+    if build_system is not None and build_system not in {"maven", "gradle"}:
+        raise ShuffleError("java.build-system must be 'maven' or 'gradle'")
+    return roots, build_system
+
+
+def _strip_gradle_comments(text: str) -> str:
+    return _GRADLE_LEXER.sub(
+        lambda match: " " if match[0].startswith(("/*", "//")) else match[0], text
+    )
+
+
+def _strip_gradle_non_production(text: str) -> str:
+    """Remove comments and balanced non-production blocks (test/javadoc/checkstyle)."""
+    cleaned = _strip_gradle_comments(text)
+    output: list[str] = []
+    pos = 0
+    length = len(cleaned)
+    while pos < length:
+        match = _GRADLE_NON_PRODUCTION.search(cleaned, pos)
+        if match is None:
+            output.append(cleaned[pos:])
+            break
+        output.append(cleaned[pos : match.start()])
+        depth = 1
+        index = match.end()
+        while index < length and depth > 0:
+            char = cleaned[index]
+            if char == "{":
+                depth += 1
+            elif char == "}":
+                depth -= 1
+            index += 1
+        output.append(" ")
+        pos = index
+    return "".join(output)
 
 
 def _inside(source: Path, project: Path, raw: str) -> str:
@@ -82,7 +117,11 @@ def _build_output(path: Path) -> bool:
 
 
 def _projects(
-    source: Path, paths: list[Path], ignored: set[str], configured: list[str] | None
+    source: Path,
+    paths: list[Path],
+    ignored: set[str],
+    configured: list[str] | None,
+    preferred_system: str | None = None,
 ) -> dict[Path, str]:
     """Discover semantics only from the shared, nonignored inventory."""
     builds: dict[Path, set[str]] = {}
@@ -99,9 +138,17 @@ def _projects(
             builds.setdefault(path.parent, set()).add(path.name)
     projects = {}
     for directory, names in sorted(builds.items()):
-        if "pom.xml" in names and names.intersection(_BUILD_FILES - {"pom.xml"}):
-            raise ShuffleError(f"Ambiguous Maven/Gradle project: {directory.relative_to(source)}")
-        projects[directory] = "maven" if "pom.xml" in names else "gradle"
+        has_maven = "pom.xml" in names
+        has_gradle = bool(names.intersection(_BUILD_FILES - {"pom.xml"}))
+        if has_maven and has_gradle:
+            if preferred_system is None:
+                raise ShuffleError(
+                    f"Ambiguous Maven/Gradle project: {directory.relative_to(source)}; "
+                    "set java.build-system in reposhuffle.toml"
+                )
+            projects[directory] = preferred_system
+        else:
+            projects[directory] = "maven" if has_maven else "gradle"
     for path in paths:
         relative = path.relative_to(source).as_posix()
         if relative in ignored or not relative.endswith(".java"):
@@ -120,35 +167,104 @@ def _projects(
     return projects
 
 
+def _parse_pom(path: Path) -> ET.Element:
+    document = ET.fromstring(path.read_bytes())
+    for element in document.iter():
+        element.tag = element.tag.rsplit("}", 1)[-1]
+    return document
+
+
+def _pom_chain(project: Path, source: Path) -> tuple[list[ET.Element], bool]:
+    """Return [child, parent, ...] within source, and whether an external parent exists."""
+    chain: list[ET.Element] = []
+    visited: set[Path] = set()
+    current = (project / "pom.xml").resolve()
+    external_parent = False
+    while len(chain) < 16 and current not in visited and current.is_file():
+        visited.add(current)
+        document = _parse_pom(current)
+        chain.append(document)
+        parent = document.find("parent")
+        if parent is None:
+            break
+        rel_element = parent.find("relativePath")
+        if rel_element is not None and not (rel_element.text or "").strip():
+            external_parent = True
+            break
+        rel = (rel_element.text or "").strip() if rel_element is not None else "../pom.xml"
+        candidate = (current.parent / rel).resolve()
+        if candidate.is_dir():
+            candidate = (candidate / "pom.xml").resolve()
+        if candidate.is_relative_to(source) and candidate.is_file():
+            current = candidate
+        else:
+            external_parent = True
+            break
+    return chain, external_parent
+
+
+def _resolve_properties(raw: str, properties: dict[str, str]) -> str:
+    for _ in range(8):
+        updated = re.sub(
+            r"\$\{([^{}]+)\}",
+            lambda m: properties.get(m[1], m[0]),
+            raw,
+        )
+        if updated == raw:
+            break
+        raw = updated
+    return raw
+
+
 def _maven_roots(
     project: Path, source: Path, configured: bool, result: Inspection
 ) -> tuple[list[str], bool]:
     path = project / "pom.xml"
     relative = path.relative_to(source).as_posix()
     try:
-        document = ET.fromstring(path.read_bytes())
-        for element in document.iter():
-            element.tag = element.tag.rsplit("}", 1)[-1]
-        raw_roots = [document.findtext("build/sourceDirectory", "src/main/java")]
-        profiles = document.findall(".//profiles//sourceDirectory")
+        chain, external_parent = _pom_chain(project, source)
+        properties: dict[str, str] = {}
+        for ancestor in reversed(chain):
+            props_node = ancestor.find("properties")
+            if props_node is not None:
+                for item in props_node:
+                    if isinstance(item.tag, str) and item.text is not None:
+                        properties[item.tag] = item.text.strip()
+        inherited_source_dir: str | None = None
+        for ancestor in chain:
+            node = ancestor.find("build/sourceDirectory")
+            if node is not None:
+                inherited_source_dir = node.text or ""
+                break
+        raw_roots = [inherited_source_dir if inherited_source_dir is not None else "src/main/java"]
+        profiles = [
+            node for ancestor in chain for node in ancestor.findall(".//profiles//sourceDirectory")
+        ]
         if profiles and not configured:
             raise ValueError("Profile-dependent source roots require java.source-dirs")
         raw_roots.extend(node.text or "" for node in profiles)
-        unknown = False
-        for plugin in document.findall(".//plugin"):
-            if plugin.findtext("artifactId") == "build-helper-maven-plugin" and any(
-                goal.text == "add-source" for goal in plugin.findall(".//goal")
-            ):
-                if not configured:
-                    raise ValueError(
-                        "Additional generated/custom source roots require java.source-dirs"
-                    )
-                nodes = plugin.findall(".//configuration/sources/source")
-                unknown = unknown or not nodes
-                raw_roots.extend(node.text or "" for node in nodes)
+        unknown = external_parent
+        for ancestor in chain:
+            plugins = [
+                *ancestor.findall("build/plugins/plugin"),
+                *ancestor.findall("profiles/profile/build/plugins/plugin"),
+            ]
+            for plugin in plugins:
+                if (
+                    plugin.findtext("artifactId") or ""
+                ).strip() == "build-helper-maven-plugin" and any(
+                    (goal.text or "").strip() == "add-source" for goal in plugin.findall(".//goal")
+                ):
+                    if not configured:
+                        raise ValueError(
+                            "Additional generated/custom source roots require java.source-dirs"
+                        )
+                    nodes = plugin.findall(".//configuration/sources/source")
+                    unknown = unknown or not nodes
+                    raw_roots.extend(node.text or "" for node in nodes)
         roots = []
         for raw in raw_roots:
-            raw = raw.strip()
+            raw = _resolve_properties(raw.strip(), properties)
             if not raw and not configured:
                 raise ValueError("Empty Maven sourceDirectory; configure java.source-dirs")
             unresolved = raw.replace("${project.basedir}", "").replace("${basedir}", "")
@@ -156,7 +272,7 @@ def _maven_roots(
                 unknown = True
                 continue
             roots.append(_inside(source, project, raw))
-        return roots, unknown
+        return list(dict.fromkeys(roots)), unknown
     except (ET.ParseError, ValueError) as exc:
         result.diagnostics.append(Diagnostic("JAVA_BUILD_CONFIGURATION", relative, str(exc)))
         return [], False
@@ -165,6 +281,9 @@ def _maven_roots(
 def _ant_match(path: str, pattern: str) -> bool:
     if "${" in pattern or any(char in pattern for char in "[]\\"):
         raise ValueError(f"Unsupported compiler source filter: {pattern}")
+    pattern = pattern.lstrip("/")
+    if pattern.endswith("/"):
+        pattern += "**"
     expression = ""
     parts = pattern.split("/")
     for index, part in enumerate(parts):
@@ -180,11 +299,31 @@ def _ant_match(path: str, pattern: str) -> bool:
     return re.fullmatch(expression, path) is not None
 
 
+def _extract_compiler_filters(
+    configuration: ET.Element | None, pom_path: str
+) -> tuple[list[str], list[str]] | None:
+    if configuration is None:
+        return None
+    if (
+        configuration.find("compilerIncludes") is not None
+        or configuration.find("compilerExcludes") is not None
+    ):
+        raise ValueError(f"{pom_path}: unsupported compiler source filters")
+    includes = [
+        node.text.strip() for node in configuration.findall("includes/include") if node.text
+    ]
+    excludes = [
+        node.text.strip() for node in configuration.findall("excludes/exclude") if node.text
+    ]
+    return includes, excludes
+
+
 def _validate_maven_filters(plan: Plan) -> None:
     """Reject layouts that change declared compiler selection, not whole projects.
 
-    Evaluate each compiler configuration independently, including inherited POM
-    scopes. Test compiler filters are deliberately untouched.
+    Aggregates production compile executions per plugin so multi-release setups
+    (e.g. a dedicated execution for module-info.java) remain valid while
+    ensuring every moved file is compiled and keeps identical filter membership.
     """
     units = [unit for unit in plan.inspection.source_units if unit.build_system == "maven"]
     for record in plan.inspection.files:
@@ -201,48 +340,57 @@ def _validate_maven_filters(plan: Plan) -> None:
         for element in document.iter():
             element.tag = element.tag.rsplit("}", 1)[-1]
         for plugin in document.findall(".//plugin"):
-            if plugin.findtext("artifactId") != "maven-compiler-plugin":
+            if (plugin.findtext("artifactId") or "").strip() != "maven-compiler-plugin":
                 continue
-            for configuration in plugin.findall(".//configuration"):
-                includes = [
-                    node.text.strip()
-                    for node in configuration.findall("includes/include")
-                    if node.text
-                ]
-                excludes = [
-                    node.text.strip()
-                    for node in configuration.findall("excludes/exclude")
-                    if node.text
-                ]
-                if (
-                    configuration.find("compilerIncludes") is not None
-                    or configuration.find("compilerExcludes") is not None
-                ):
-                    raise ValueError(f"{record.path}: unsupported compiler source filters")
-                if not includes and not excludes:
+            plugin_filters = _extract_compiler_filters(plugin.find("configuration"), record.path)
+            base_inc, base_exc = plugin_filters if plugin_filters is not None else ([], [])
+            executions = plugin.findall("executions/execution")
+            effective: list[tuple[list[str], list[str]]] = []
+            has_default_compile = False
+            for execution in executions:
+                exec_id = (execution.findtext("id") or "").strip()
+                goals = {(g.text or "").strip() for g in execution.findall("goals/goal")}
+                if goals and "compile" not in goals:
                     continue
+                if exec_id == "default-compile":
+                    has_default_compile = True
+                exec_filters = _extract_compiler_filters(
+                    execution.find("configuration"), record.path
+                )
+                if exec_filters is not None:
+                    inc = exec_filters[0] if exec_filters[0] else base_inc
+                    exc = exec_filters[1] if exec_filters[1] else base_exc
+                    effective.append((inc, exc))
+                else:
+                    effective.append((base_inc, base_exc))
+            if not has_default_compile:
+                effective.append((base_inc, base_exc))
+            if not any(inc or exc for inc, exc in effective):
+                continue
 
-                def selected(path, includes=includes, excludes=excludes):
-                    return (
-                        not includes or any(_ant_match(path, value) for value in includes)
-                    ) and not any(_ant_match(path, value) for value in excludes)
+            def _make_predicate(inc: list[str], exc: list[str]):
+                return lambda path: (
+                    (not inc or any(_ant_match(path, value) for value in inc))
+                    and not any(_ant_match(path, value) for value in exc)
+                )
 
-                for unit in affected:
-                    root = PurePosixPath(unit.root)
-                    for original, target in plan.mapping.items():
-                        before = PurePosixPath(original)
-                        if original == target or not before.is_relative_to(root):
-                            continue
-                        old = before.relative_to(root).as_posix()
-                        new = PurePosixPath(target).relative_to(root).as_posix()
-                        if not selected(old):
-                            raise ValueError(
-                                f"{record.path}: compiler source selection: cannot relocate excluded source {original}"
-                            )
-                        if selected(old) != selected(new):
-                            raise ValueError(
-                                f"{record.path}: relocation changes compiler source selection for {original}; path filters are not rewritten"
-                            )
+            predicates = [_make_predicate(inc, exc) for inc, exc in effective]
+            for unit in affected:
+                root = PurePosixPath(unit.root)
+                for original, target in plan.mapping.items():
+                    before = PurePosixPath(original)
+                    if original == target or not before.is_relative_to(root):
+                        continue
+                    old = before.relative_to(root).as_posix()
+                    new = PurePosixPath(target).relative_to(root).as_posix()
+                    if not any(pred(old) for pred in predicates):
+                        raise ValueError(
+                            f"{record.path}: compiler source selection: cannot relocate excluded source {original}"
+                        )
+                    if any(pred(old) != pred(new) for pred in predicates):
+                        raise ValueError(
+                            f"{record.path}: relocation changes compiler source selection for {original}; path filters are not rewritten"
+                        )
 
 
 class JavaAdapter:
@@ -270,7 +418,8 @@ class JavaAdapter:
         source = source.expanduser().resolve()
         if not source.is_dir():
             raise ShuffleError(f"Not a project directory: {source}")
-        configured = source_dirs if source_dirs is not None else _configuration(source)
+        config_roots, preferred_system = _configuration(source)
+        configured = source_dirs if source_dirs is not None else config_roots
         selection = (
             [(source / root).resolve() for root in configured] if configured is not None else None
         )
@@ -282,7 +431,7 @@ class JavaAdapter:
 
         result = Inspection(source, language=self.name)
         paths, ignored = _walk_tree(source, result, exclude_directory=excluded_output)
-        projects = _projects(source, paths, ignored, configured)
+        projects = _projects(source, paths, ignored, configured, preferred_system)
         active = {path for path in paths if path.relative_to(source).as_posix() not in ignored}
         if not result.ok:
             return result
@@ -298,23 +447,37 @@ class JavaAdapter:
                 for name in ("build.gradle", "build.gradle.kts"):
                     build = project / name
                     if build in active:
-                        text = build.read_text(encoding="utf-8-sig")
+                        rel_build = build.relative_to(source).as_posix()
+                        try:
+                            raw_text = build.read_text(encoding="utf-8-sig")
+                        except UnicodeError as exc:
+                            result.diagnostics.append(
+                                Diagnostic(
+                                    "JAVA_BUILD_CONFIGURATION",
+                                    rel_build,
+                                    f"Gradle script is not valid UTF-8: {exc}",
+                                )
+                            )
+                            continue
+                        production_dsl = _strip_gradle_non_production(raw_text)
                         if configured is None and re.search(
-                            r"\b(?:srcDir|srcDirs|setSrcDirs|setSource)\b", text
+                            r"\b(?:srcDir|srcDirs|setSrcDirs|setSource)\b", production_dsl
                         ):
                             result.diagnostics.append(
                                 Diagnostic(
                                     "JAVA_BUILD_CONFIGURATION",
-                                    build.relative_to(source).as_posix(),
+                                    rel_build,
                                     "Custom Gradle source collection requires java.source-dirs; "
                                     "dynamic DSL is not executed or rewritten.",
                                 )
                             )
-                        if re.search(r"\b(?:include|exclude)\s*\(?\s*['\"][^'\"]*\.java", text):
+                        if re.search(
+                            r"\b(?:include|exclude)\s*\(?\s*['\"][^'\"]*\.java", production_dsl
+                        ):
                             result.diagnostics.append(
                                 Diagnostic(
                                     "JAVA_BUILD_CONFIGURATION",
-                                    build.relative_to(source).as_posix(),
+                                    rel_build,
                                     "Path-filtered Java inputs are not safely adaptable statically.",
                                 )
                             )
@@ -374,18 +537,9 @@ class JavaAdapter:
                 result.diagnostics.append(
                     Diagnostic("JAVA_SOURCE_ROOT", root, "Source roots must not overlap")
                 )
-        seen = {directory.casefold(): directory for directory in result.directories}
-        if len(seen) != len(result.directories):
-            result.diagnostics.append(Diagnostic("CASE_COLLISION", ".", "Directory case collision"))
+        record_case_collisions(result, paths)
         for path in paths:
             relative = path.relative_to(source).as_posix()
-            if relative.casefold() in seen:
-                result.diagnostics.append(
-                    Diagnostic(
-                        "CASE_COLLISION", relative, f"Conflicts with {seen[relative.casefold()]}"
-                    )
-                )
-            seen[relative.casefold()] = relative
             sha256, size = file_hash(path)
             if contents is not None:
                 contents.defer(relative, path, sha256)

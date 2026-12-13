@@ -69,10 +69,18 @@ def adapt_maven_plugins(plan: Plan, ant_match) -> None:
             if configuration is None and artifact == "maven-javadoc-plugin":
                 configuration = ET.SubElement(plugin, "configuration")
                 changed = True
-            configurations = (
-                [configuration] if configuration is not None else []
-            ) + plugin.findall("executions/execution/configuration")
-            for config in configurations:
+            plugin_has_includes = configuration is not None and (
+                configuration.find("sourceFileIncludes") is not None
+                or any(
+                    configuration.findtext(name, "").strip()
+                    for name in ("subpackages", "sourcepath", "excludePackageNames")
+                )
+            )
+            configurations = [
+                *((configuration, True) for _ in ([1] if configuration is not None else [])),
+                *((node, False) for node in plugin.findall("executions/execution/configuration")),
+            ]
+            for config, is_plugin_level in configurations:
                 fields = (
                     ("sourceFileIncludes", "sourceFileExcludes")
                     if artifact == "maven-javadoc-plugin"
@@ -112,9 +120,11 @@ def adapt_maven_plugins(plan: Plan, ant_match) -> None:
                                 severity="warning",
                             )
                         )
-                    else:
+                    elif is_plugin_level or not plugin_has_includes:
                         includes = ET.SubElement(config, "sourceFileIncludes")
                         ET.SubElement(includes, "sourceFileInclude").text = "**/*.java"
+                        if is_plugin_level:
+                            plugin_has_includes = True
                         changed = True
             if not changed:
                 return data

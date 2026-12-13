@@ -902,3 +902,122 @@ def test_standard_build_collects_relocated_sources(project, tmp_path, system, mu
         )
         assert result.returncode == 0, result.stderr
         assert result.stdout.strip() == "ok"
+
+
+def test_java_env_package_preserved_while_maven_multi_execution_and_ant_slash_work(project):
+    pom = POM.replace(
+        "<version>3.13.0</version>",
+        "<version>3.13.0</version>"
+        "<executions>"
+        "<execution><id>default-compile</id><goals><goal>compile</goal></goals>"
+        "<configuration><excludes><exclude>module-info.java</exclude></excludes></configuration></execution>"
+        "<execution><id>compile-java9</id><goals><goal>compile</goal></goals>"
+        "<configuration><includes><include>module-info.java</include></includes></configuration></execution>"
+        "</executions>",
+    )
+    files = {
+        **sources(),
+        "pom.xml": pom,
+        "src/main/java/module-info.java": "module demo { exports demo; }\n",
+        "src/main/java/demo/env/EnvConfig.java": "package demo.env; public class EnvConfig {}\n",
+    }
+    plan = build_plan(project(files), seed=42)
+    assert plan.ok, plan.to_dict()
+    assert "src/main/java/demo/env/EnvConfig.java" in plan.mapping
+    assert (
+        plan.mapping["src/main/java/demo/env/EnvConfig.java"]
+        != "src/main/java/demo/env/EnvConfig.java"
+    )
+    # Trailing slash Ant filter on maven-source-plugin
+    from reposhuffle.adapters.java import _ant_match
+
+    assert _ant_match("demo/env/EnvConfig.java", "demo/env/")
+    assert _ant_match("demo/Main.java", "/demo/Main.java")
+
+
+def test_java_parent_pom_inheritance(project):
+    parent_pom = (
+        "<project><modelVersion>4.0.0</modelVersion><groupId>demo</groupId>"
+        "<artifactId>parent</artifactId><version>1</version><packaging>pom</packaging>"
+        "<properties><custom.src>src/java</custom.src></properties>"
+        "<build><sourceDirectory>${custom.src}</sourceDirectory></build></project>"
+    )
+    child_pom = (
+        "<project><modelVersion>4.0.0</modelVersion>"
+        "<parent><groupId>demo</groupId><artifactId>parent</artifactId><version>1</version></parent>"
+        "<artifactId>child</artifactId></project>"
+    )
+    source = project(
+        {
+            "pom.xml": parent_pom,
+            "child/pom.xml": child_pom,
+            "child/src/java/demo/Main.java": "package demo; public class Main {}\n",
+        }
+    )
+    plan = build_plan(source, seed=42)
+    assert plan.ok, plan.to_dict()
+    assert plan.mapping["child/src/java/demo/Main.java"] != "child/src/java/demo/Main.java"
+
+
+def test_java_dual_build_system_config(project):
+    dual = project(
+        {
+            **sources("pom.xml"),
+            "build.gradle": 'plugins { id("java") }\n',
+            "reposhuffle.toml": '\ufeff[java]\nbuild-system = "maven"\n',
+        }
+    )
+    dual_plan = build_plan(dual, seed=42)
+    assert dual_plan.ok, dual_plan.to_dict()
+    assert dual_plan.inspection.source_units[0].build_system == "maven"
+
+
+def test_java_gradle_comments_and_non_production_blocks(project):
+    files = {
+        **sources("build.gradle"),
+        "build.gradle": (
+            'plugins { id("java") }\n'
+            "// srcDir 'ignored-comment'\n"
+            "/* exclude '**/Commented.java' */\n"
+            "javadoc {\n  exclude '**/Internal.java'\n}\n"
+            "sourceSets.test {\n  java.srcDir('extra-test')\n}\n"
+        ),
+    }
+    plan = build_plan(project(files), seed=42)
+    assert plan.ok, plan.to_dict()
+
+
+def test_java_gradle_invalid_encoding_is_diagnostic(project):
+    bad = project({**sources("build.gradle"), "build.gradle": b"\xff\xfeinvalid"})
+    bad_plan = build_plan(bad, seed=42)
+    assert not bad_plan.ok
+    assert any(d.rule == "JAVA_BUILD_CONFIGURATION" for d in bad_plan.inspection.diagnostics)
+
+
+def test_java_text_block_char_literal_kotlin_anchor_and_javadoc_execution(project):
+    plugin = (
+        "<plugin><artifactId>maven-javadoc-plugin</artifactId>"
+        "<configuration><sourceFileIncludes><sourceFileInclude>demo/**</sourceFileInclude></sourceFileIncludes></configuration>"
+        "<executions><execution><id>jar</id><configuration><doclint>none</doclint></configuration></execution></executions>"
+        "</plugin>"
+    )
+    files = {
+        **sources(),
+        "pom.xml": POM.replace("</plugins>", plugin + "</plugins>"),
+        "src/test/java/demo/QuoteTest.java": (
+            "package demo;\n"
+            "class QuoteTest {\n"
+            "    char q = '\"';\n"
+            '    String block = """\nhello "world"\n""";\n'
+            '    String ref = "demo/Helper.java";\n'
+            "}\n"
+        ),
+        "src/test/kotlin/demo/KotlinRefTest.kt": 'val path = "other/Main.java"\n',
+    }
+    plan = build_plan(project(files), seed=42)
+    assert plan.ok, plan.to_dict()
+    assert plan.mapping["src/main/java/demo/Helper.java"] == "src/main/java/demo/Helper.java"
+    assert plan.mapping["src/main/java/other/Main.java"] == "src/main/java/other/Main.java"
+    assert plan.mapping["src/main/java/demo/Main.java"] != "src/main/java/demo/Main.java"
+    # Execution configuration must not get injected **/*.java overriding plugin-level sourceFileIncludes
+    assert b"**/*.java" not in plan.contents["pom.xml"]

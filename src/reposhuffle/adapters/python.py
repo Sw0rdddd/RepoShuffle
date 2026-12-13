@@ -23,10 +23,10 @@ def _flat_names(files: list[FileRecord]) -> dict[str, str]:
     result = {}
     for record in sorted(files, key=lambda f: f.path):
         path = PurePosixPath(record.path)
-        if counts[path.name.casefold()] == 1 and path.name != "__init__.py":
+        if counts[path.name.casefold()] == 1 and path.name.casefold() != "__init__.py":
             name = path.name
         else:
-            stem = "_package" if path.name == "__init__.py" else path.stem
+            stem = "_package" if path.name.casefold() == "__init__.py" else path.stem
             index = 1
             while True:
                 name = f"{stem}_{index}{path.suffix}"
@@ -38,8 +38,16 @@ def _flat_names(files: list[FileRecord]) -> dict[str, str]:
     return result
 
 
+def _unique_module_name(plan: Plan, directory: str, stem: str) -> str:
+    used = {path.casefold() for path in plan.contents}
+    name = stem
+    while f"{directory}/{name}.py".casefold() in used:
+        name += "_"
+    return name
+
+
 def _generated(plan: Plan, path: str, data: bytes, reason: str) -> None:
-    if path in plan.contents:
+    if path.casefold() in {existing.casefold() for existing in plan.contents}:
         raise ShuffleError(f"Generated file collides with an existing file: {path}")
     plan.generated[path] = reason
     plan.contents[path] = data
@@ -50,7 +58,7 @@ def _move(plan: Plan, records: list[FileRecord], zone: str, layout: NumberedLayo
     if plan.mode == "random":
         names = {
             record.path: names[record.path]
-            if record.is_package
+            if PurePosixPath(record.path).name.casefold() == "__init__.py"
             else PurePosixPath(record.path).name
             for record in records
         }
@@ -105,9 +113,7 @@ def _relocate(plan: Plan, layout: NumberedLayout) -> None:
             physical = PurePosixPath(plan.mapping[record.path]).relative_to(zone).with_suffix("")
             aliases[".".join(physical.parts)] = canonical
         if aliases:
-            runtime_name = "_internal_aliases"
-            while f"{zone}/{runtime_name}.py" in plan.contents:
-                runtime_name += "_"
+            runtime_name = _unique_module_name(plan, zone, "_internal_aliases")
             logical_storage = next(
                 iter(_logical_storage_packages(plan, {PurePosixPath(zone)})),
                 PurePosixPath(zone).name,
@@ -125,15 +131,9 @@ def _relocate(plan: Plan, layout: NumberedLayout) -> None:
 
 def _package(plan: Plan, name: str, root: str) -> None:
     files = [f for f in plan.inspection.files if f.owner == name and f.module]
-    moving = [f for f in files if f.role == "source"]
-    if not moving:
+    if not any(f.role == "source" for f in files):
         return
     prefix = _prefix(plan, root)
-    for record in moving:
-        if record.is_package:
-            # Keep package discovery and resource roots in wheels; the finder
-            # executes the real initializer at its moved location, not this marker.
-            _generated(plan, record.path, b"", "package resource directory marker")
     routes = {}
     for record in files:
         if record.module == name:
@@ -157,9 +157,7 @@ def _package(plan: Plan, name: str, root: str) -> None:
         if not any(path.startswith(directory + "/") for path in plan.contents):
             # A Python marker survives wheel packaging without fabricating an
             # __init__.py for a namespace package or writing at import time.
-            marker = prefix + "_resources"
-            while f"{directory}/{marker}.py" in plan.mapping:
-                marker += "_"
+            marker = _unique_module_name(plan, directory, prefix + "_resources")
             _generated(plan, f"{directory}/{marker}.py", b"", "namespace resource directory marker")
     runtime_name, route_name = prefix + "_runtime", prefix + "_routes"
     runtime = (Path(__file__).parents[1] / "runtime.py").read_bytes()
@@ -180,7 +178,7 @@ def _scripts(plan: Plan) -> None:
     for record in plan.inspection.files:
         if record.role == "script":
             groups.setdefault(record.owner or ".", []).append(record)
-    for root, files in sorted(groups.items()):
+    for _, files in sorted(groups.items()):
         for record in files:
             _generated(
                 plan,

@@ -3,16 +3,15 @@
 from __future__ import annotations
 
 import ast
-import tokenize
 from dataclasses import replace
-from io import BytesIO
 from pathlib import Path, PurePosixPath
 
 from .contents import SnapshotContents, digest, file_hash
-from .inventory import _walk_tree, matches
+from .inventory import _walk_tree, matches, record_case_collisions
 from .models import Diagnostic, FileRecord, Inspection, ShuffleError, SourceUnit
 from .project import discover, identifier
 from .references import location_sensitive, referenced
+from .rewrite import decode_python
 
 BUILD_SCRIPTS = {"setup.py", "conftest.py"}
 NESTED_PROJECT_FILES = {"pyproject.toml", "setup.py", "setup.cfg", "Cargo.toml"}
@@ -41,11 +40,6 @@ def _resource_directories(source: Path, paths: list[Path]) -> set[Path]:
             continue
         directories.update(parent for parent in path.parents if parent.is_relative_to(source))
     return directories
-
-
-def decode_python(data: bytes) -> str:
-    encoding, _ = tokenize.detect_encoding(BytesIO(data).readline)
-    return data.decode(encoding)
 
 
 def _preserve_compiled_fallbacks(result: Inspection) -> None:
@@ -199,26 +193,9 @@ def read_tree(
     }
     resources = _resource_directories(source, paths)
     reference_sets: dict[str, tuple[set[Path], set[Path], bool, set[str]]] = {}
-    seen: dict[str, str] = {}
-    for directory in result.directories:
-        if directory.casefold() in seen:
-            result.diagnostics.append(
-                Diagnostic(
-                    "CASE_COLLISION",
-                    directory,
-                    f"Conflicts with {seen[directory.casefold()]} on Windows.",
-                )
-            )
-        seen[directory.casefold()] = directory
+    record_case_collisions(result, paths)
     for path in paths:
         rel = path.relative_to(source).as_posix()
-        if rel.casefold() in seen:
-            result.diagnostics.append(
-                Diagnostic(
-                    "CASE_COLLISION", rel, f"Conflicts with {seen[rel.casefold()]} on Windows."
-                )
-            )
-        seen[rel.casefold()] = rel
         if path.suffix == ".py" or path.name in {"pyproject.toml", "setup.cfg"}:
             data = path.read_bytes()
             sha256, size = digest(data), len(data)
@@ -250,11 +227,15 @@ def read_tree(
                 if areas:
                     owner = max(areas, key=len)
                     role, reason = "script", "implementation script area"
-            protected = any(
-                part in AUXILIARY_SCOPES or part.startswith(".")
-                for part in PurePosixPath(rel).parts[:-1]
+            protected = (
+                any(
+                    part in AUXILIARY_SCOPES or part.startswith(".")
+                    for part in PurePosixPath(rel).parts[:-1]
+                )
+                or path.name.startswith("test_")
+                or path.name.endswith("_test.py")
             )
-            if protected or path.name.startswith("test_") or path.name.endswith("_test.py"):
+            if protected:
                 role, reason = "preserved", "test/documentation/fixture scope"
             if include and not matches(rel, include):
                 role, reason = "preserved", "outside explicit include selection"
@@ -278,8 +259,8 @@ def read_tree(
                 role, reason = "preserved", "nested project"
             if path.name == "__init__.py":
                 role, reason = "preserved", "package initialization entry"
-            if module in anchors:
-                role, reason = "preserved", anchors[module]
+            if module in anchors or rel in anchors:
+                role, reason = "preserved", anchors.get(module) or anchors[rel]
             if rel in ignored:
                 role, reason = "preserved", "matched .gitignore rule"
             if role in {"source", "script"}:

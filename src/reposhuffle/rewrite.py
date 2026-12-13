@@ -2,17 +2,21 @@
 
 from __future__ import annotations
 
-import os
+import posixpath
+import tokenize
+from io import BytesIO
 from pathlib import PurePosixPath
 
 import libcst as cst
 
 
-def bootstrap(
-    data: bytes, runtime: str, routes: str, prefix: str, logical_root: str | None = None
-) -> bytes:
-    module = cst.parse_module(data)
-    body = list(module.body)
+def decode_python(data: bytes) -> str:
+    encoding, _ = tokenize.detect_encoding(BytesIO(data).readline)
+    return data.decode(encoding)
+
+
+def insertion_offset(body: list[cst.BaseStatement]) -> int:
+    """Return index after module docstring and any __future__ import statements."""
     offset = 0
     if body and isinstance(body[0], cst.SimpleStatementLine):
         first = body[0].body[0]
@@ -23,13 +27,22 @@ def bootstrap(
     while (
         offset < len(body)
         and isinstance(body[offset], cst.SimpleStatementLine)
-        and all(
+        and any(
             isinstance(n, cst.ImportFrom)
             and cst.helpers.get_full_name_for_node(n.module) == "__future__"
             for n in body[offset].body
         )
     ):
         offset += 1
+    return offset
+
+
+def bootstrap(
+    data: bytes, runtime: str, routes: str, prefix: str, logical_root: str | None = None
+) -> bytes:
+    module = cst.parse_module(data)
+    body = list(module.body)
+    offset = insertion_offset(body)
     code = (
         f"from .{runtime} import install as _internal_install\n"
         f"from .{routes} import ROUTES as _internal_routes\n"
@@ -43,7 +56,7 @@ def bootstrap(
 
 
 def script_entry(old: str, target: str, data: bytes) -> bytes:
-    relative = os.path.relpath(target, str(PurePosixPath(old).parent)).replace("\\", "/")
+    relative = posixpath.relpath(target, str(PurePosixPath(old).parent))
     header = data.splitlines(keepends=True)[0] if data.startswith(b"#!") else b""
     code = f"""# Generated entry; implementation lives at {relative}.
 def _internal_launch():

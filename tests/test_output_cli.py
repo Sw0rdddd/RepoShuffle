@@ -129,3 +129,14 @@ def test_cli_blocking_diagnostics_are_json(project, capsys):
 def test_cli_missing_input(capsys, tmp_path):
     assert main(["shuffle", str(tmp_path / "missing")]) == 2
     assert not json.loads(capsys.readouterr().err)["ok"]
+
+
+def test_cli_inspect_rejects_unused_layout_flags_and_invalid_gitignore_encoding(project, capsys):
+    source = project({"main.py": "pass\n"})
+    assert main(["inspect", str(source), "--seed", "42"]) == 2
+    assert not json.loads(capsys.readouterr().err)["ok"]
+    assert main(["inspect", str(source), "--max-depth", "2"]) == 2
+    assert not json.loads(capsys.readouterr().err)["ok"]
+    (source / ".gitignore").write_bytes(b"\xff\xfeinvalid\n")
+    assert main(["inspect", str(source)]) == 2
+    assert not json.loads(capsys.readouterr().err)["ok"]

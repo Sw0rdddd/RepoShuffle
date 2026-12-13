@@ -16,7 +16,7 @@ from .layout import (
     _validated_complexity,
 )
 from .models import Diagnostic, Inspection, Plan, ShuffleError
-from .paths import select_project
+from .paths import is_safe_relative_path, select_project
 
 
 def _validate_source_dirs(source_dirs: list[str] | None) -> None:
@@ -136,6 +136,11 @@ def build_plan(
             if parent != PurePosixPath(".")
         )
         targets = files | directories
+        for path in (*plan.mapping, *targets, *inspection.directories):
+            if not is_safe_relative_path(path):
+                plan.diagnostics.append(
+                    Diagnostic("UNSAFE_PATH", path, "Output path is not portable or safe.")
+                )
         if files & directories or len({path.casefold() for path in targets}) != len(targets):
             raise ShuffleError("Case-insensitive file/directory output collision")
         hashes = dict(plan._content_hashes())

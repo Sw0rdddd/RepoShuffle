@@ -8,7 +8,7 @@
 
 | 模块 | 职责 |
 | --- | --- |
-| `inventory.py`、`paths.py` | 遍历、忽略规则、项目选择与字节清单 |
+| `inventory.py`、`paths.py` | 遍历、虚拟环境与忽略规则、标准 glob 匹配、大小写碰撞检查、TOML/安全路径校验与字节清单 |
 | `contents.py`、`transform.py` | 磁盘后备内容、存储名分配及可审计迁移 |
 | `layout.py` | 唯一随机分配器与布局统计，不感知包或类 |
 | `plan.py`、`documentation.py` | 只读规划和公共文档引用处理 |

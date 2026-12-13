@@ -79,3 +79,22 @@ def test_container_prefixed_physical_alias_and_support_name_collision(project, r
         encoding="utf-8",
     )
     assert run_module(output / "shuffled", "check") == "ok\n"
+
+
+def test_path_hook_survives_path_importer_cache_clear(project, run_module):
+    source = project(
+        {
+            "demo/__init__.py": "",
+            "demo/worker.py": "VALUE=1\n",
+            "check.py": (
+                "import importlib, pkgutil, sys, demo\n"
+                "sys.path_importer_cache.clear()\n"
+                "importlib.invalidate_caches()\n"
+                "names = [m.name for m in pkgutil.iter_modules(demo.__path__)]\n"
+                "assert names == ['worker'], names\n"
+                "print('ok')\n"
+            ),
+        }
+    )
+    output = apply_plan(build_plan(source, mode="random", seed=42))
+    assert run_module(output / "shuffled", "check") == "ok\n"
