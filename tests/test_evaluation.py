@@ -683,3 +683,37 @@ def test_comparison_does_not_confuse_equal_counts_with_equal_nodes():
     result = compare(original, transformed)
     assert result["added_nodes"] == ["b"]
     assert result["removed_nodes"] == ["a"]
+
+
+def test_junit_results_merges_only_passed_upstream_retries(tmp_path):
+    snapshot = tmp_path / "snapshot"
+    first = snapshot / "build/test-results/test/TEST-DemoTest.xml"
+    retry = snapshot / "build/test-results/retryTest/TEST-DemoTest.xml"
+    first.parent.mkdir(parents=True)
+    retry.parent.mkdir(parents=True)
+    first.write_text(
+        '<testsuite tests="3">'
+        '<testcase classname="demo.DemoTest" name="flaky"/>'
+        '<testcase classname="demo.DemoTest" name="flaky_failed"><failure>boom</failure></testcase>'
+        '<testcase classname="demo.DemoTest" name="still_bad"><failure>boom</failure></testcase>'
+        "</testsuite>",
+        encoding="utf-8",
+    )
+    retry.write_text(
+        '<testsuite tests="2">'
+        '<testcase classname="demo.DemoTest" name="flaky_failed"/>'
+        '<testcase classname="demo.DemoTest" name="still_bad"><failure>still boom</failure></testcase>'
+        "</testsuite>",
+        encoding="utf-8",
+    )
+    merged = harness.junit_results([first], 0, snapshot, retry_paths=[retry])
+    assert merged["complete"]
+    assert merged["counts"] == {"passed": 2, "failure": 1}
+    assert merged["cases"]["build/test-results/test::demo.DemoTest::flaky_failed"] == ["passed"]
+    assert merged["cases"]["build/test-results/test::demo.DemoTest::still_bad"] == ["failure"]
+    assert merged["retried_passed"] == ["build/test-results/test::demo.DemoTest::flaky_failed"]
+
+    # Non-zero build exit must never treat retried nodes as passed.
+    failed = harness.junit_results([first], 1, snapshot, retry_paths=[retry])
+    assert failed["cases"]["build/test-results/test::demo.DemoTest::flaky_failed"] == ["failure"]
+    assert "retried_passed" not in failed

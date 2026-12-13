@@ -394,7 +394,12 @@ class PythonRunner:
         return result
 
 
-def junit_results(paths: list[Path], exit_code: int | None, snapshot: Path) -> dict:
+def junit_results(
+    paths: list[Path],
+    exit_code: int | None,
+    snapshot: Path,
+    retry_paths: list[Path] | None = None,
+) -> dict:
     cases = {}
     counts = collections.Counter()
     complete = bool(paths)
@@ -405,7 +410,40 @@ def junit_results(paths: list[Path], exit_code: int | None, snapshot: Path) -> d
         for node, outcomes in result["cases"].items():
             cases.setdefault(scope + "::" + node, []).extend(outcomes)
         counts.update(result["counts"])
-    return {"complete": complete and bool(cases), "counts": dict(counts), "cases": cases}
+    retried_passed: list[str] = []
+    if complete and exit_code == 0 and retry_paths:
+        retry_cases: dict[str, list[str]] = {}
+        retry_ok = True
+        for path in sorted(retry_paths):
+            result = junit_result(path, exit_code, snapshot, allow_empty=True)
+            retry_ok = retry_ok and result["complete"]
+            for node, outcomes in result["cases"].items():
+                retry_cases.setdefault(node, []).extend(outcomes)
+        if retry_ok and retry_cases:
+            for key, outcomes in cases.items():
+                _, _, node = key.partition("::")
+                retry_outcomes = retry_cases.get(node)
+                if (
+                    retry_outcomes
+                    and all(value == "passed" for value in retry_outcomes)
+                    and any(value in {"failure", "error"} for value in outcomes)
+                ):
+                    updated = []
+                    for value in outcomes:
+                        if value in {"failure", "error"}:
+                            counts[value] -= 1
+                            if counts[value] == 0:
+                                del counts[value]
+                            counts["passed"] += 1
+                            updated.append("passed")
+                            retried_passed.append(key)
+                        else:
+                            updated.append(value)
+                    cases[key] = updated
+    payload = {"complete": complete and bool(cases), "counts": dict(counts), "cases": cases}
+    if retried_passed:
+        payload["retried_passed"] = sorted(retried_passed)
+    return payload
 
 
 def jar_inventory(snapshot: Path, patterns: list[str]) -> dict:
@@ -643,9 +681,16 @@ class JavaRunner:
             args.timeout,
         )
         paths = sorted({path for pattern in profile["reports"] for path in snapshot.glob(pattern)})
-        results = junit_results(paths, executed["exit"], snapshot)
+        retry_paths = sorted(
+            {
+                path
+                for pattern in profile.get("retry_reports", [])
+                for path in snapshot.glob(pattern)
+            }
+        )
+        results = junit_results(paths, executed["exit"], snapshot, retry_paths=retry_paths)
         report_root = work / f"{snapshot_name}-reports"
-        for path in paths:
+        for path in [*paths, *retry_paths]:
             target = report_root / path.relative_to(snapshot)
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(path, target)

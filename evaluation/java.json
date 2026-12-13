@@ -2,8 +2,8 @@
   "commons-lang": {
     "language": "java",
     "url": "https://github.com/apache/commons-lang.git",
-    "revision": "29ccc7665f3bc5d84155a3092ab2209a053324e6",
-    "ref": "rel/commons-lang-3.17.0",
+    "revision": "562de6e40e0742f471adefcf05bd4b273d995028",
+    "ref": "rel/commons-lang-3.22.0",
     "env": {"JAVA_TOOL_OPTIONS": "-Djunit.jupiter.execution.parallel.enabled=false", "MAVEN_ARGS": "-Dsurefire.runOrder=alphabetical -DreuseForks=false"},
     "jdk": 17,
     "build_system": "maven",
@@ -91,6 +91,7 @@
     "source_dirs": ["mockito-core/src/main/java"],
     "tasks": ["--max-workers=1", "clean", ":mockito-core:test", ":mockito-core:jar"],
     "reports": ["mockito-core/build/test-results/test/TEST-*.xml"],
+    "retry_reports": ["mockito-core/build/test-results/retryTest/TEST-*.xml"],
     "artifacts": ["mockito-core/build/libs/*.jar"]
   },
   "commons-cli": {

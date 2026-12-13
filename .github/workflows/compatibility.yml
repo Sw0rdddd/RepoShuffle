@@ -86,15 +86,39 @@ jobs:
           python - <<'PY'
           import hashlib
           import os
+          import random
+          import time
+          import urllib.error
           import urllib.request
           import zipfile
           from pathlib import Path
-          base = 'https://repo.maven.apache.org/maven2/org/apache/maven/apache-maven/3.9.9/apache-maven-3.9.9-bin.zip'
+          urls = [
+              'https://repo.maven.apache.org/maven2/org/apache/maven/apache-maven/3.9.9/apache-maven-3.9.9-bin.zip',
+              'https://archive.apache.org/dist/maven/maven-3/3.9.9/binaries/apache-maven-3.9.9-bin.zip',
+          ]
           archive = Path(os.environ['RUNNER_TEMP']) / 'maven.zip'
-          urllib.request.urlretrieve(base, archive)
-          with urllib.request.urlopen(base + '.sha512') as response:
-              expected = response.read().decode().split()[0]
-          assert hashlib.sha512(archive.read_bytes()).hexdigest() == expected
+          headers = {'User-Agent': 'RepoShuffle-CI/0.6.0'}
+          def download(url, target):
+              req = urllib.request.Request(url, headers=headers)
+              with urllib.request.urlopen(req, timeout=60) as resp:
+                  target.write_bytes(resp.read())
+          last_error = None
+          for attempt in range(6):
+              url = urls[attempt % len(urls)]
+              try:
+                  download(url, archive)
+                  sha_req = urllib.request.Request(url + '.sha512', headers=headers)
+                  with urllib.request.urlopen(sha_req, timeout=60) as resp:
+                      remote_sha = resp.read().decode().split()[0]
+                  actual = hashlib.sha512(archive.read_bytes()).hexdigest()
+                  if actual != remote_sha:
+                      raise ValueError(f'SHA-512 mismatch from {url}')
+                  break
+              except (urllib.error.URLError, TimeoutError, ValueError) as exc:
+                  last_error = exc
+                  time.sleep(min(2 ** attempt, 20) + random.uniform(0.5, 2.5))
+          else:
+              raise RuntimeError(f'Failed to download Maven 3.9.9: {last_error}')
           with zipfile.ZipFile(archive) as bundle:
               bundle.extractall(archive.parent)
           binary = archive.parent / 'apache-maven-3.9.9/bin'
