@@ -20,4 +20,12 @@
 
 ## 远端 Actions 复验
 
-推送 `main` 后的 `checks`（Windows/Linux × Python 3.10–3.13，含 Java 17 + Maven + Gradle 受控构建用例）与 `real-repository compatibility`（Python 10 仓库 + Java 10 仓库 × Windows/Linux，共 40 项对照任务）待运行完成后按实际结果回填。
+对应提交 `a494f57e83ba7ae0cc60559d736e783969d274a3`（工具版本 `0.6.0`）：
+
+- **[checks #49094073466](https://github.com/Sw0rdddd/RepoShuffle/actions/runs/49094073466)**：**8/8 全部通过**（`ubuntu-latest` / `windows-latest` × Python `3.10`–`3.13`，含 Java 17 + Maven + Gradle 9.1.0 受控构建用例、Ruff 检查与格式校验、sdist/wheel 打包构建）。
+- **[real-repository compatibility #49094073574](https://github.com/Sw0rdddd/RepoShuffle/actions/runs/49094073574)**：对照矩阵 **37/40 通过**（另含 1 个成功的 `profiles` 配置生成任务，合计 38/41 任务成功）：
+  - **Python 矩阵：20/20 全部通过**（10 仓库 × Windows/Linux，flat/random × seed=42/123，含 wheel 构建、隔离安装与导入检查）。
+  - **Java 矩阵：17/20 通过**（Commons CSV、Codec、CLI、Text，Gson、jsoup、Jackson Core、SpotBugs 双平台通过；Mockito Windows 通过；全部通过项均满足完整测试节点/结果对照、JAR 类清单一致及逐文件生产编译输入覆盖）。
+  - **3 项未通过的真实记录**（严格保留，不豁免节点或修改上游断言）：
+    1. `commons-lang`（Linux 与 Windows，2 项）：未转换原版在 `org.apache.commons.lang3.time.FastDatePrinterTimeZonesTest.testCalendarTimezoneRespected` 出现 9 处上游时区/冬令时（MDT/MST、CDT/CST、PDT/PST）断言失败（`original exit=1`，`baseline_failed=True`），未进入转换版测试，不属于 RepoShuffle 转换引入的问题。
+    2. `mockito`（Linux，1 项）：Windows 双种子与 Linux `random-123`（2212 通过、72 跳过，430 个迁移源码编译输入覆盖与 JAR 类清单一致）均通过；仅 Linux `random-42` 在并发测试 `StrictStubbingEndToEndTest::concurrent_sessions_in_different_threads` 产生 1 次 JUnit 失败记录（Gradle 退出码为 `0`，430 个迁移源码编译输入覆盖与 JAR 类清单仍一致），按严格节点对照规则判为未通过。
